@@ -894,10 +894,28 @@ struct AwakeClock {
 }
 
 impl AwakeClock {
+    /// The time since the start of the system, in milliseconds.
     fn uptime() -> Option<u64> {
         let text = std::fs::read_to_string("/proc/uptime").ok()?;
-        let whole = text.split(['.', ' ']).next()?;
-        whole.parse().ok()
+        Self::uptime_millis(&text)
+    }
+
+    /// Whole seconds alone would count a second at each change of the
+    /// digit, thus a client could lock one second before its idle time.
+    fn uptime_millis(text: &str) -> Option<u64> {
+        let first = text.split_whitespace().next()?;
+        let (whole, part) = first.split_once('.').unwrap_or((first, ""));
+        let seconds: u64 = whole.parse().ok()?;
+
+        // The first three digits of the part, with a zero for each one
+        // that the file does not give.
+        let mut digits = [b'0'; 3];
+        for (digit, byte) in digits.iter_mut().zip(part.bytes()) {
+            *digit = byte;
+        }
+        let millis: u64 = std::str::from_utf8(&digits).ok()?.parse().ok()?;
+
+        seconds.checked_mul(1000)?.checked_add(millis)
     }
 
     fn now() -> Self {
@@ -912,7 +930,7 @@ impl AwakeClock {
     /// times gives the count of `Instant`, which no sleep moves.
     fn elapsed(&self) -> (u64, bool) {
         match (self.uptime, Self::uptime()) {
-            (Some(then), Some(now)) => (now.saturating_sub(then), true),
+            (Some(then), Some(now)) => (now.saturating_sub(then) / 1000, true),
             _ => (self.instant.elapsed().as_secs(), false),
         }
     }
@@ -2257,6 +2275,17 @@ pub async fn run_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_uptime_reads_in_milliseconds() {
+        assert_eq!(AwakeClock::uptime_millis("5.99 12.00\n"), Some(5990));
+        assert_eq!(AwakeClock::uptime_millis("6.00 12.00\n"), Some(6000));
+        assert_eq!(AwakeClock::uptime_millis("350735.4 1.0"), Some(350_735_400));
+        assert_eq!(AwakeClock::uptime_millis("7"), Some(7000));
+        assert_eq!(AwakeClock::uptime_millis("7.1234"), Some(7123));
+        assert_eq!(AwakeClock::uptime_millis("7.x"), None);
+        assert_eq!(AwakeClock::uptime_millis(""), None);
+    }
 
     #[test]
     fn the_debug_form_of_a_command_and_of_an_update_shows_no_value() {
