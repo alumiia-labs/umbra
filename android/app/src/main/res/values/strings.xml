@@ -961,6 +961,8 @@
         <item quantity="other">After %1$d minutes of inactivity</item>
     </plurals>
     <string name="lock_auto_lock">Auto-lock</string>
+    <string name="lock_screen_block">Block screenshots</string>
+    <string name="lock_screen_block_note">No screenshot, no screen recording, and no assistant of the device reads UMBRA. The other person can still take a screenshot.</string>
     <string name="lock_no_message_while_locked">While UMBRA is locked, no message arrives.</string>
     <string name="lock_message_waits_while_locked">While UMBRA is locked, an alert shows that a message waits. The message arrives at the unlock.</string>
 

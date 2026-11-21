@@ -1,10 +1,8 @@
 package com.alumiialabs.umbra
 
-import android.app.Activity
 import android.content.Context
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.WindowManager
 import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -91,10 +89,13 @@ fun RecoveryCodeScreen(onBack: () -> Unit, push: (Screen) -> Unit = {}) {
         RecoveryPrompt.seen(context)
     }
     DisposableEffect(Unit) {
-        val window = (context as? Activity)?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // The window stays secure with the screen block off (IMP-202).
+        val activity = context as? MainActivity
+        Core.secretViews += 1
+        activity?.secureWindow()
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            Core.secretViews -= 1
+            activity?.secureWindow()
             digits?.fill('\u0000')
         }
     }
@@ -139,10 +140,13 @@ fun SecretDigitsScreen(title: String, note: String, onBack: () -> Unit, load: ((
     var digits by remember { mutableStateOf<CharArray?>(null) }
     LaunchedEffect(Unit) { load { digits = it } }
     DisposableEffect(Unit) {
-        val window = (context as? Activity)?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // The window stays secure with the screen block off (IMP-202).
+        val activity = context as? MainActivity
+        Core.secretViews += 1
+        activity?.secureWindow()
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            Core.secretViews -= 1
+            activity?.secureWindow()
             digits?.fill('\u0000')
         }
     }

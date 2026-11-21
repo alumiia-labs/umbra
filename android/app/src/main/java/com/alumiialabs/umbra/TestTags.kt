@@ -186,6 +186,7 @@ object TestTags {
     const val SETTINGS_DOWNLOAD = "settings_download"
     const val SETTINGS_PASSPHRASE = "settings_passphrase"
     const val SETTINGS_AUTO_LOCK = "settings_auto_lock"
+    const val SETTINGS_SCREEN_BLOCK = "settings_screen_block"
     const val SETTINGS_RECOVERY = "settings_recovery"
     const val SETTINGS_DEVICES = "settings_devices"
     const val SETTINGS_RESET = "settings_reset"

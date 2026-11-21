@@ -1,7 +1,7 @@
 # UMBRA Protocol Specification — Part 13: Anti-Abuse Without Identifiers
 
 **Status:** Draft
-**Version:** 0.61.1
+**Version:** 0.62.0
 **Date:** 2026-11-20
 
 ---

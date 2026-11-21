@@ -984,6 +984,14 @@ private fun SettingsTab(push: (Screen) -> Unit) {
                 },
                 leads = false,
             )
+            HorizontalDivider(color = Palette.Divider)
+            ToggleRow(
+                stringResource(R.string.lock_screen_block),
+                Core.screenBlock,
+                detail = stringResource(R.string.lock_screen_block_note),
+                icon = "eye-slash",
+                tag = TestTags.SETTINGS_SCREEN_BLOCK,
+            ) { Core.turnScreenBlock(it) }
 
             SectionLabel(stringResource(R.string.settings_identity))
             LaunchedEffect(Unit) { Core.readBackup() }

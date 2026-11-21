@@ -9024,6 +9024,19 @@ impl Handle {
         Ok(inner.client.set_auto_lock(seconds, &mut OsRng)?)
     }
 
+    /// Whether the platform keeps each window of the client out of a
+    /// screenshot, a screen recording, and the assistant of the platform
+    /// (`IMP-202`). On with no stored value.
+    pub fn screen_block(&self) -> Result<bool, FfiError> {
+        Ok(locked(&self.inner).client.screen_block()?)
+    }
+
+    /// Turns the screen block of this device on or off (`IMP-204`).
+    pub fn set_screen_block(&self, is_on: bool) -> Result<(), FfiError> {
+        let mut inner = locked(&self.inner);
+        Ok(inner.client.set_screen_block(is_on, &mut OsRng)?)
+    }
+
     /// Changes the passphrase of the device (`IMP-118`). The store key and
     /// each record stay. A wrong current passphrase changes nothing. The
     /// cost comes from a new measure on this device (`IMP-117`), thus a

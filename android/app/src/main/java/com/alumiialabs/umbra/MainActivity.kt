@@ -55,6 +55,8 @@ class MainActivity : ComponentActivity() {
                 .collect(::holdScreen)
         }
         lifecycleScope.launch { snapshotFlow { Core.locksForIdle }.collect { showCover() } }
+        secureWindow()
+        lifecycleScope.launch { snapshotFlow { Core.blocksScreen }.collect { secureWindow() } }
 
         val root = FrameLayout(this)
         // No autofill service reads a view of the app. A service that sees
@@ -211,24 +213,34 @@ class MainActivity : ComponentActivity() {
         cover.visibility = if (isInFront && !Core.locksForIdle) View.GONE else View.VISIBLE
     }
 
+    /**
+     * IMP-202: with the screen block on, the platform takes no screenshot
+     * and no recording of the window, and its assistant reads no content.
+     *
+     * IMP-055: before API 33 the platform can take the task snapshot
+     * before the cover draws, thus the window is also secure while it is
+     * not in front.
+     */
+    fun secureWindow() {
+        val isBehind = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && !isInFront
+        if (Core.blocksScreen || isBehind) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     override fun onPause() {
         isInFront = false
         showCover()
-        // IMP-055: before API 33 the platform can take the task snapshot
-        // before the cover draws, thus the window is secure while it is
-        // not in front.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
+        secureWindow()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
         isInFront = true
+        secureWindow()
         showCover()
         Core.resumed()
         Battery.read(this)

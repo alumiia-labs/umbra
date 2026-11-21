@@ -81,9 +81,9 @@ column when a crate implements the requirement and a test covers it.
 | `GRP` | 245 | 69 | 0 | 0 | 5 | **319** |
 | `ATT` | 153 | 47 | 2 | 0 | 3 | **205** |
 | `ABU` | 71 | 29 | 1 | 0 | 0 | **101** |
-| `IMP` | 120 | 41 | 1 | 0 | 2 | **164** |
+| `IMP` | 123 | 41 | 1 | 0 | 2 | **167** |
 | `SEC` | 4 | 3 | 0 | 0 | 1 | **8** |
-| **All** | 2198 | 652 | 8 | 0 | 66 | **2924** |
+| **All** | 2201 | 652 | 8 | 0 | 66 | **2927** |
 
 ## SCP — Scope and Conventions
 
@@ -3098,6 +3098,9 @@ Source: `spec/14-implementation.md`
 | `IMP-188` | §14.6.4 | MUST | An unlock | An unlock MUST check the passphrase against the header, also when the client is unlocked already. |  |  |
 | `IMP-200` | §14.6.1 | MUST | The native library of the client | The native library of the client MUST overwrite each block of its Rust heap with zero bytes before it frees that block. |  |  |
 | `IMP-201` | §14.6.4 | MUST | A client | A client MUST open the database with `PRAGMA auto_vacuum=INCREMENTAL`, and it MUST run `PRAGMA incremental_vacuum` after a deletion batch, before the checkpoint of `IMP-043`. |  |  |
+| `IMP-202` | §14.6.6 | MUST | While the screen block is on, an Android client | While the screen block is on, an Android client MUST set `FLAG_SECURE` on each window. |  |  |
+| `IMP-203` | §14.6.6 | MUST | The screen block | The screen block MUST be on with no stored value, and while the store is locked. |  |  |
+| `IMP-204` | §14.6.6 | MUST | A client | A client MUST let the user turn the screen block off. |  |  |
 
 ## SEC — Security Considerations
 

@@ -523,6 +523,28 @@ def scenario_lock(devices):
     bubble(alice, "chat_bubble_out", "bob looks at the home screen")
 
 
+def scenario_screen_block(devices):
+    """IMP-202 to IMP-204: the window refuses a screenshot until the user turns the block off."""
+    alice = devices[0]
+    home(alice)
+    alice.wait_secure(True)
+
+    alice.tap("tabs_settings")
+    alice.tap_node(alice.scroll_to("settings_screen_block"))
+    alice.wait_secure(False)
+
+    # A locked store gives no setting, thus the block is on there.
+    lock(alice)
+    alice.wait_secure(True)
+    unlock(alice)
+    alice.wait("tabs_chats", 60)
+    alice.wait_secure(False)
+
+    alice.tap("tabs_settings")
+    alice.tap_node(alice.scroll_to("settings_screen_block"))
+    alice.wait_secure(True)
+
+
 def scenario_passphrase(devices):
     """The store opens with the new passphrase alone, and then with the first one again."""
     alice = devices[0]
@@ -844,6 +866,7 @@ SCENARIOS = [
     ("notification", scenario_notification, 2),
     ("receipts arrive", scenario_receipts_arrive, 2),
     ("lock", scenario_lock, 2),
+    ("screen block", scenario_screen_block, 2),
     ("passphrase", scenario_passphrase, 2),
     ("offline", scenario_offline, 2),
     ("group", scenario_group, 2),

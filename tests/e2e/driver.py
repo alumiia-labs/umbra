@@ -84,6 +84,23 @@ class Device:
     def stop(self):
         self.shell(f"am force-stop {PACKAGE}")
 
+    def is_secure(self):
+        """Whether the window of the app refuses a screenshot (`FLAG_SECURE`)."""
+        dump = self.shell("dumpsys window windows")
+        windows = [block for block in dump.split("  Window #") if f"{PACKAGE}/" in block.split("\n", 1)[0]]
+        if not windows:
+            raise Fault(f"{self.serial}: no window of the app shows")
+        return any(re.search(r"\bfl=[^\n}]*\bSECURE\b", block) for block in windows)
+
+    def wait_secure(self, expected, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.is_secure() == expected:
+                return
+            time.sleep(0.5)
+        state = "takes" if expected else "refuses"
+        raise Fault(f"{self.serial}: the window still {state} a screenshot")
+
     def nodes(self):
         """Each node of the window that is on the screen now."""
         for _ in range(5):

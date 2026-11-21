@@ -337,6 +337,9 @@ const SETTINGS: TableId = TableId(0x0A);
 /// `RecipientId`.
 pub(crate) const NOTIFY_STATE: TableId = TableId(0x1D);
 const AUTO_LOCK_SETTING: &[u8] = b"auto-lock";
+/// Whether the platform keeps each window of the client out of a
+/// screenshot (`IMP-202`). One byte, and zero is off.
+const SCREEN_BLOCK_SETTING: &[u8] = b"screen-block";
 /// The automatic download limit of this device, in bytes (`IMP-167`).
 pub(crate) const AUTO_DOWNLOAD_SETTING: &[u8] = b"auto-download";
 /// Whether the automatic download waits for a network with no cost by the
@@ -2069,6 +2072,42 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         let seconds: [u8; 8] = plain.as_slice().try_into().map_err(|_| Error::Integrity)?;
 
         Ok(u64::from_be_bytes(seconds))
+    }
+
+    /// Whether the screen block is on (`IMP-202`). It is on with no stored
+    /// value, and on for a value that does not read (`IMP-203`, `IMP-188`).
+    pub fn screen_block(&self) -> Result<bool, Error> {
+        let stored = row_fault(self.screen_block_setting())?;
+
+        Ok(stored.flatten() != Some(false))
+    }
+
+    /// The stored value of the screen block, if the store holds one.
+    fn screen_block_setting(&self) -> Result<Option<bool>, Error> {
+        let store = &self.open_ref()?.store;
+        let row = store.row_id(SETTINGS, SCREEN_BLOCK_SETTING);
+        let Some(plain) = store.get(SETTINGS, &row)? else {
+            return Ok(None);
+        };
+
+        match plain.as_slice() {
+            [0] => Ok(Some(false)),
+            [1] => Ok(Some(true)),
+            _ => Err(Error::Integrity),
+        }
+    }
+
+    /// Turns the screen block of this device on or off (`IMP-204`).
+    pub fn set_screen_block<R: CryptoRng + ?Sized>(
+        &mut self,
+        is_on: bool,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        let open = self.open_mut()?;
+        let row = open.store.row_id(SETTINGS, SCREEN_BLOCK_SETTING);
+        let mut batch = open.store.begin();
+        batch.put(SETTINGS, row, None, &[u8::from(is_on)], rng)?;
+        Ok(batch.commit()?)
     }
 
     /// The largest padded size of a received file whose download starts at
@@ -8820,6 +8859,35 @@ mod tests {
             client.take_outgoing().map(|record| record.message),
             Some(sent)
         );
+    }
+
+    /// IMP-203, IMP-204: the screen block is on until the user turns it
+    /// off, the store keeps the choice, and a value that does not read is
+    /// on.
+    #[test]
+    fn the_screen_block_is_on_until_the_user_turns_it_off() {
+        use super::{SCREEN_BLOCK_SETTING, SETTINGS};
+        let (mut client, mut rng, _, _) = client_with_contact(337);
+        assert_eq!(client.screen_block(), Ok(true));
+
+        client.set_screen_block(false, &mut rng).unwrap();
+        assert_eq!(client.screen_block(), Ok(false));
+        client.lock();
+        client.unlock(&units("correct horse"), 1_000).unwrap();
+        assert_eq!(client.screen_block(), Ok(false));
+
+        client.set_screen_block(true, &mut rng).unwrap();
+        assert_eq!(client.screen_block(), Ok(true));
+
+        client.set_screen_block(false, &mut rng).unwrap();
+        let open = client.open_mut().unwrap();
+        let setting = open.store.row_id(SETTINGS, SCREEN_BLOCK_SETTING);
+        let mut batch = open.store.begin();
+        batch
+            .put(SETTINGS, setting, None, &[7; 2], &mut rng)
+            .unwrap();
+        batch.commit().unwrap();
+        assert_eq!(client.screen_block(), Ok(true));
     }
 
     /// IMP-188: a setting that the platform reads with the open store and

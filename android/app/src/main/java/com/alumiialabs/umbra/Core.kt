@@ -421,6 +421,7 @@ object Core {
         val idleSeconds = opened.autoLockSeconds().toLong()
         val downloadLimit = opened.autoDownloadLimit()
         val downloadWifiOnly = opened.autoDownloadUnmeteredOnly()
+        val blocksScreenshots = opened.screenBlock()
 
         // IMP-168: the core knows the cost of the network before a record
         // arrives.
@@ -436,6 +437,7 @@ object Core {
             autoLockSeconds = idleSeconds
             autoDownloadLimit = downloadLimit
             autoDownloadWifiOnly = downloadWifiOnly
+            screenBlock = blocksScreenshots
             lastBackupAt = backupAt
             ownsChannels = owns
             restoreNote = null
@@ -2320,6 +2322,26 @@ object Core {
     fun setAutoLock(seconds: Long) = call { client ->
         client.setAutoLock(seconds.toULong())
         main.post { autoLockSeconds = seconds }
+    }
+
+    /** Whether the user keeps the screen block on (`IMP-204`). On until an open store says off. */
+    var screenBlock by mutableStateOf(true)
+        private set
+
+    /** The count of the views that show a secret, as a recovery code. */
+    var secretViews by mutableIntStateOf(0)
+
+    /**
+     * Whether each window takes `FLAG_SECURE` (`IMP-202`). A locked store
+     * gives no setting, thus the block is on there (`IMP-203`). A view of
+     * a secret keeps the block on with the setting off.
+     */
+    val blocksScreen: Boolean
+        get() = screenBlock || phase != Phase.Open || secretViews > 0
+
+    fun turnScreenBlock(on: Boolean) = call { client ->
+        client.setScreenBlock(on)
+        main.post { screenBlock = on }
     }
 
     /**

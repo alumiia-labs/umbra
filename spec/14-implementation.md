@@ -1,7 +1,7 @@
 # UMBRA Protocol Specification — Part 14: Implementation Requirements and Assurance
 
 **Status:** Draft
-**Version:** 0.61.1
+**Version:** 0.62.0
 **Date:** 2026-11-20
 
 ---
@@ -1408,11 +1408,32 @@ A **platform store** is a location that the client does not encrypt under
 **Each social affordance stays.** A user can save a file, copy a message, and
 take a screenshot. Each of those is an explicit user action, and no rule below
 removes one. Part 2 rule `THR-013` names those actions as its one exception.
+The screen block below is on at first, and a user who wants a screenshot turns
+it off.
 
-The reference client offers no screenshot block for a conversation. A block
+**The screen block.**
+
+A screenshot is an action of the user. A reader of the screen that the
+platform starts is not: an assistant of the platform, a screen recording of
+another application, and a cast to another display read each window that does
+not refuse them.
+
+- **[IMP-202]** While the screen block is on, an Android client MUST set
+  `FLAG_SECURE` on each window. Thus the platform takes no screenshot and no
+  screen recording of the client, and its assistant reads no content of it.
+- **[IMP-203]** The screen block MUST be on with no stored value, and while
+  the store is locked. A view that shows a Recovery Code or another secret
+  keeps the block on with the setting off.
+- **[IMP-204]** A client MUST let the user turn the screen block off. The
+  setting belongs to one device.
+
+The reference client offers no screen block for one conversation. The block
 binds the device of the user alone, and the other party can take a screenshot
-all the same, thus the block tells the user of a protection that it does not
-give. Part 13 §13.10 also makes a report about a private conversation a
+all the same. Thus the text of the setting says so, and the block tells the
+user of no protection against the other party. Part 13 §13.10 makes a report
+about a private conversation a screenshot, thus a user turns the block off for
+that report. A platform with no such flag, as iOS, cannot hold `IMP-202`: a
+client there hides its content while a recording runs, and it cannot stop a
 screenshot.
 
 **The decrypted attachment.**
