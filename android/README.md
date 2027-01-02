@@ -88,6 +88,10 @@ grep -oE '(groupId|artifactId|version): "[^"]*"' \
 Each line of the output is an advisory. Update the library, or write down
 why the advisory does not apply to the app.
 
+| Advisory | Library | Why it does not apply |
+| --- | --- | --- |
+| GHSA-xxph-c9ww-hj94 | `guava` 33.3.1-android, which CameraX takes | It needs Java deserialization of foreign data. The app deserializes no Java object, and R8 removes the three named classes from the release build. |
+
 A release ships the `arm64-v8a` library alone. The `x86_64` library is for
 the emulator, and the debug build alone holds it.
 
