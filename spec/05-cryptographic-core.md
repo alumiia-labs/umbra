@@ -1,7 +1,7 @@
 # UMBRA Protocol Specification — Part 5: Cryptographic Core
 
 **Status:** Draft
-**Version:** 0.63.0
+**Version:** 0.63.1
 **Date:** 2027-01-01
 
 ---

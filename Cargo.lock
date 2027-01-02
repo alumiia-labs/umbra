@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-core"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "precis-profiles",
  "umbra-crypto",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-crypto"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "argon2",
  "blake2",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-ffi"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "getrandom 0.4.3",
  "rusqlite",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-onion"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "aes",
  "ctr",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-queue"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "umbra-crypto",
  "umbra-wire",
@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-relay"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "aws-lc-rs",
  "getrandom 0.4.3",
@@ -1648,11 +1648,11 @@ dependencies = [
 
 [[package]]
 name = "umbra-simd"
-version = "0.63.0"
+version = "0.63.1"
 
 [[package]]
 name = "umbra-transport"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "quinn",
  "rustls",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "umbra-wire"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "serde_json",
  "umbra-crypto",

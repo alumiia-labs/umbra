@@ -1,7 +1,7 @@
 # UMBRA Protocol Specification — Part 8: Notifications and Mobile Delivery
 
 **Status:** Draft
-**Version:** 0.63.0
+**Version:** 0.63.1
 **Date:** 2027-01-01
 
 ---
