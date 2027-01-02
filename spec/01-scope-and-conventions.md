@@ -1,7 +1,7 @@
 # UMBRA Protocol Specification — Part 1: Scope, Conventions, and Terminology
 
 **Status:** Draft
-**Version:** 0.63.2
+**Version:** 0.63.3
 **Date:** 2027-01-02
 
 ---

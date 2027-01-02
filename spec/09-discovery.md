@@ -1,7 +1,7 @@
 # UMBRA Protocol Specification — Part 9: Discovery, Handles, and Key Transparency
 
 **Status:** Draft
-**Version:** 0.63.2
+**Version:** 0.63.3
 **Date:** 2027-01-02
 
 ---
