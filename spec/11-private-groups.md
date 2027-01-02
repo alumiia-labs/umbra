@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 11: Private Groups (2–500)
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -583,7 +583,7 @@ K_ij    = HKDF-SHA3-256( salt = "", ikm = ss_ij,
                          info = "umbra/v1/group-tag" || group_id || min(pk_i, pk_j) || max(pk_i, pk_j), L = 32 )
 tag_j   = HMAC-SHA3-256( K_ij, "umbra/v1/group-tag" || group_id || BE32(e) || BE32(t)
                                || BE16(sender_index) || BE32(counter) || BE32(roster_epoch)
-                               || SHA3-256(app) )[0..12]
+                               || SHA3-256(app) || K_rec(e, t) )[0..12]
 ```
 
 `min` and `max` compare the two 32-byte public keys in byte order. `K_ij` is
@@ -598,6 +598,27 @@ symmetric in `i` and `j`, thus each pair computes it once and caches it.
 - **[GRP-238]** A sender MUST compute one tag for each active member of
   `roster_epoch` other than itself, with the derivation above. **[GRP-239]** A
   sender MUST put 12 zero bytes at its own position of a dense vector.
+- **[GRP-447]** A sender MUST end the input of each tag with the 32-byte
+  `K_rec(e, t)` of §11.3.2 that seals the record. A receiver MUST take the
+  `K_rec(e, t)` under which the record opened. An epoch can have two secrets
+  (`GRP-273`), and a tag then holds under one of them alone.
+
+  > *Cause.* Without that key, a member that makes a rival secret for an epoch
+  > can open a record of another member and seal it again under the rival. The
+  > tag then verifies, and the record proves a second holder that does not
+  > exist.
+  >
+  > The input is `K_rec(e, t)` and not `K_e`. A member that joined inside the
+  > epoch holds the slot chain and no `K_e` (`GRP-384`). The sender and the
+  > receiver each hold `K_rec(e, t)` already. `K_rec(e, t)` is an HKDF output
+  > of the epoch secret, thus no member can choose a rival secret that gives
+  > the same key.
+  >
+  > The tag gives no oracle on `K_rec(e, t)`. It lies inside the AEAD under
+  > that key, its HMAC key `K_ij` is known to two members that both hold
+  > `K_rec(e, t)`, and it is 96 bits of the output. A test of a guess against
+  > the tag costs no less than a test against the AEAD tag. The slot tag of
+  > §11.4.2 covers `k_e` in the same way.
 - **[GRP-240]** A receiver MUST verify the tag at its own position under
   `K_{sender,self}`, where `sender_index` names the sender. **[GRP-241]** A
   receiver MUST reject a record whose tag fails. **[GRP-242]** A receiver MUST
@@ -612,9 +633,9 @@ symmetric in `i` and `j`, thus each pair computes it once and caches it.
 proves authorship to no third party, and G10 of Part 2 §2.3 holds for group
 content. A third member cannot forge a tag to `j` without `K_ij`, thus an
 insider cannot impersonate another member. The tag covers `SHA3-256(app)`,
-`e`, `t`, `counter`, and `roster_epoch`, thus an insider that holds the slot
-key cannot change the content, the position, or the roster view of a record
-that another member sent.
+`e`, `t`, `counter`, `roster_epoch`, and `K_rec(e, t)`. Thus an insider that
+holds the slot key cannot change the content, the position, the roster view,
+or the epoch secret of a record that another member sent.
 
 **What the tag costs.** The dense vector costs 12 bytes for each member. At
 `GROUP_MAX` = 500 that is 6 000 bytes, and §11.2 puts a record at 500 members
@@ -866,6 +887,18 @@ secret that a plain member lacks.
    session. A `GKEY` of an older epoch can have moved the replica back, and a
    replica in that state refuses as one with no queue does (`GRP-210`).
    `GRP-362` holds for each such `GKEY`.
+
+   **[GRP-450]** A member that holds a record of a later epoch than its own
+   MUST NOT send a `GKEY` for `GKEY_HOLD` from the arrival of the oldest such
+   record. When that time passed, or when it holds no such record, it MUST
+   send each `GKEY` that the rules above call for.
+
+   > *Cause.* The group can be at the later epoch, and the `GKEY` would move
+   > the replica back. But no key opened that record, thus its `epoch` field
+   > is the claim of any party that can post to the queue. An excluded party
+   > can post for `GROUP_WRITE_GRACE`. Without a bound in time, one false
+   > record would stop the `GKEY` that ends the access of that party. In
+   > `GKEY_HOLD` the member asks for each epoch of `GRP-449` one time.
 4. Switch its own sending to `e + 1`.
 
 The relay keeps the previous `read_pk` for `GROUP_READ_GRACE` and the previous
@@ -904,6 +937,7 @@ member MUST select the secret that it sends under as follows:
 
 - The group *holds* a secret at a member when a record of an active member
   other than the rotator of that secret opens under it, and its tag verifies.
+  A second copy of a record that the member took before does not count.
 - When the group holds one of the two secrets, the member MUST send under
   that secret.
 - When the group holds the two secrets, the member MUST send under the secret
@@ -924,8 +958,11 @@ rule above puts before it.
 > a secret that no other member holds. A `GKEY` of that secret then moves each
 > replica away from the credentials of the group.
 >
-> A record of a third member under a secret proves a second holder of it. In
-> a race of two honest rotators, each member sends under the secret that it
+> A record of a third member under a secret proves a second holder of it. Its
+> tag covers the record key of that secret (`GRP-447`), thus no other member
+> can move the record to another secret.
+>
+> In a race of two honest rotators, each member sends under the secret that it
 > read first. Each record under one secret moves the members that hold the
 > other one, and the lower index stands when the group writes under the two.
 > Each member holds the two secrets, thus each member reads each record
@@ -953,7 +990,9 @@ every member the current one when that record arrives. That member MUST keep
 the secret of the one-slot record as the alternate under the same two
 conditions. When the first condition held for the secret of the one-slot
 record before that record arrived, that secret MUST stay the current one
-until the group holds the other secret.
+until the group holds the other secret. The member MUST then make the other
+secret the current one. The one-slot record names no rotator, thus the order
+of two indexes does not apply.
 
 A member MUST keep the alternate of an epoch for the `GROUP_EPOCH_GRACE` of
 that epoch, also after the next epoch installs. **[GRP-274]** A receiver MUST
@@ -1242,6 +1281,16 @@ the epoch the member lacks, and `index` is 0.
   Outside those graces, the member MUST send that `KeyRequest` on a pairwise
   channel to any member of the group that it holds a channel with. Part 6
   rules `WIR-456` and `WIR-457` state the same carrier.
+- **[GRP-449]** The held records of a member can name more than one epoch above
+  its own. The requests of that member MUST then take those epochs in turn.
+  The epoch that the most held records name comes first, and the lower epoch
+  comes first when two counts are equal. The turn covers the first
+  `LACKED_EPOCHS_MAX` of them.
+
+  > *Cause.* No key of the member opens a held record, thus its `epoch` field
+  > is not verified. With requests for the highest epoch alone, one false
+  > record with the highest value would take each request of `GRP-295`, and no
+  > member would supply the epoch that the group is at.
 - **[GRP-375]** Any active member that reads a `KeyRequest` of scope `0x02`
   from an index that the current roster holds MUST answer, after the backoff
   of §11.4.1 and only if no `KeySupply` of status `0x01` of an active member
@@ -1527,6 +1576,20 @@ group record. The states of Part 14 §14.9.1 that a group record reaches are
   sender, `msg_id`) (Part 6 §6.6). **[GRP-036]** A client MUST remove a
   duplicate by that triple. **[GRP-037]** A client MUST NOT use a ciphertext
   hash as an identifier, because Part 6 §6.1.1 rule 5 prohibits that use.
+- **[GRP-445]** A receiver MUST keep the triple of each message that it stored
+  for `GROUP_TAKEN_TTL`, also after the message left its store. In that time it
+  MUST discard each other copy of the message. A receiver keeps at most
+  `GROUP_TAKEN_MAX` of these triples for each group, and the oldest go first.
+
+  > *Cause.* Each replica gives each record, and the second copy can come in a
+  > later session. A timed message, or a message that the user deleted, would
+  > come back with that copy. `GROUP_TAKEN_TTL` covers the slot window, the
+  > slot skew, one partial slot, and `GROUP_ROSTER_WAIT`. No copy of the record
+  > opens after that time (`GRP-228`, `GRP-253`).
+  >
+  > A backup carries no such triple, because the triple of a timed message would
+  > leave the device (Part 7 `DEV-215`). Thus a device that is restored or linked
+  > in that time can show a deleted message again.
 - **[GRP-038]** A receiver MUST resolve a target only inside the group that
   carried the naming record. **[GRP-039]** A receiver MUST resolve that target
   only against the messages of the member that the verified tag names.
@@ -1562,9 +1625,9 @@ group record. The states of Part 14 §14.9.1 that a group record reaches are
   the group, a different key, and each tag verifies. The members then seal
   under different keys, and the key supply of §11.4.3 answers with different
   keys. The group does not converge before the next rotation by an honest
-  member. `GRP-273` bounds one case: a second record for an epoch moves no
-  member before a third member writes under its secret. Thus one member
-  alone splits the group only with the first record of an epoch.
+  member. `GRP-273` and `GRP-447` bound one case: a second record for an
+  epoch moves no member before a third member writes under its secret. Thus
+  one member alone splits the group only with the first record of an epoch.
 
   This is a loss of availability and of consistency, and no loss of
   confidentiality against a party outside the group. v1 does not close this
@@ -1934,7 +1997,21 @@ keeps no member in a group against its will.
   to that role. A client MUST NOT show such an epoch as a change of role.
 - **[GRP-443]** Before an admin posts an add under `GRP-310`, it MUST post
   the epoch of `GRP-441` for each role holder that its path does not back,
-  when `GRP-441` permits that epoch and the roster takes it.
+  when `GRP-441` permits that epoch and the roster takes it. An admin MUST do
+  the same before it answers a request under `GRP-330`, and it MUST NOT answer
+  with a snapshot whose path does not back each role.
+- **[GRP-448]** The authority path can hold an entry that makes a member
+  `owner`, or that moves the role of a member by a re-key. That path then also
+  holds the first later granting epoch that gives that member a role below
+  `owner`. The creator needs no such entry, because its key backs each role
+  that it holds.
+
+  > *Cause.* A demoted owner can stay a granter on the path of another role. An
+  > admin can later give the demoted member a role below `owner`. Without the
+  > demotion, a verifier still takes that member for an owner, and it refuses
+  > that grant under `GRP-063`. Each snapshot of the group then fails
+  > `GRP-399`, and no member joins. The rule adds at most one entry for each
+  > entry of the path.
 
 > *Cause of `GRP-441`.* A client of an earlier build kept no `RekeyRecord`
 > (`GRP-427`). A role holder that re-keyed under such a client has no entry on
@@ -2439,7 +2516,16 @@ and the authority path of §11.9.3 at the moment of its admission. The
   fails do not move the time of the first request.
 - **[GRP-330]** An admin that reads a `KeyRequest` of scope `0x03` MUST answer
   with a `SnapshotNotice` (type `0x08`) as a group record that carries a fresh
-  descriptor at the current `roster_epoch`.
+  descriptor at the current `roster_epoch`. **[GRP-451]** An admin MUST answer
+  at most `SNAPSHOT_POSTER_RATE` such requests of one member on the group
+  queue, and at most that number of one contact on a pairwise channel. It MUST
+  answer at most `KEY_REQUEST_RATE` of them for one group in each 24 h. A
+  request above the first bound MUST NOT count against the second one.
+
+  > *Cause.* An honest member asks once in each day (`GRP-433`). Each answer
+  > costs an upload, thus the group has a bound. Without the bound for each
+  > member, one member could take each answer of the day, and a restored
+  > member would get none.
 
   A member that takes such a snapshot MUST verify its path from the roster key
   of the creator, whether or not the creator is still a member or an owner.
@@ -2504,6 +2590,8 @@ admission.
 | `GROUP_EPOCH_MAX_AGE` | 30 days from `t_e`, measured by each member (§11.4.1, `GRP-360`) |
 | `GROUP_EPOCH_GRACE` | 24 h from the installation of the next epoch, measured by the receiver (§11.3.2) |
 | `GROUP_ROSTER_WAIT` | 24 h from the arrival of the held record, measured by the receiver (§11.3.5) |
+| `GROUP_TAKEN_TTL` | 51 h from the store of the message, measured by the receiver (§11.7) |
+| `GROUP_TAKEN_MAX` | 16 384 triples for each group (§11.7) |
 | `GROUP_GAP_TIMEOUT` | 60 s from the first record above the gap, measured by the reader (§11.2.2) |
 | `GROUP_RELINK_FIRST` | 1 s from the end of a group-queue link, measured by the client (§11.2.2) |
 | `GROUP_RELINK_MAX` | 60 s (§11.2.2) |
@@ -2521,6 +2609,9 @@ admission.
 | `REKEY_RATE` | 4 `RekeyRecord`s for each member in each 24 h; a receiver counts 4 in 24 slots (§11.9.4) |
 | `MOD_ACTION_MAX` | 20 actions in one moderation epoch (§11.9.6) |
 | `KEY_REQUEST_RATE` | 8 in each 24 h: epoch requests for one group (§11.4.3), and pairwise requests to one peer (Part 6 §6.6.11 rule `WIR-337`) |
+| `SNAPSHOT_POSTER_RATE` | 2 in each 24 h: snapshot requests that an admin answers for one asker (§11.9.8, `GRP-451`) |
+| `LACKED_EPOCHS_MAX` | 4 epochs that the key requests of one member take in turn (§11.4.3, `GRP-449`) |
+| `GKEY_HOLD` | 4 h from the arrival of the oldest held record of a later epoch, measured by the member (§11.4.1, `GRP-450`). It equals `LACKED_EPOCHS_MAX` × `GROUP_SLOT` |
 | `POLL_GROUP_MAX` | 100 members (§11.11) |
 | `MENTION_MAX` | 16 mentions in one record, and Part 6 §6.6.5 gives the field |
 | `POLL_OPTION_MAX` | 12 options in one poll |
@@ -2661,7 +2752,10 @@ The re-key below is that move, and it needs no admin.
 - **[GRP-345]** At a device revocation of Part 7 §7.7 and at a full identity
   reset of Part 7 §7.7.1, a remaining device MUST make a new
   `GroupRosterSeed_g` for each group that the user holds, and it MUST derive
-  the three keys of §11.9.1 from it.
+  the three keys of §11.9.1 from it. **[GRP-446]** That device MUST keep the
+  fact that it owes the re-key of a group that it shows as closed or as
+  lapsed, and it MUST post the record when the group opens (`GRP-210`,
+  `GRP-405`).
 - **[GRP-365]** For each such group, that device MUST post a `RekeyRecord` of
   Part 6 §6.6.3 as a group record. The record chains the roster: it carries
   `epoch_index` and `previous_epoch_hash` under `GRP-314` and `GRP-315`, the

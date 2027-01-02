@@ -539,23 +539,22 @@ impl Directory {
 
     /// Takes the signed rotations of the log key set, from the first set
     /// after the genesis set to the set of the signers, in order
-    /// (`DIS-045`, `DIS-198`). Each set holds a higher epoch than the one
-    /// before it, and the last one is the set that the heads name.
+    /// (`DIS-045`, `DIS-198`). Each set holds the next epoch and the
+    /// signatures of the set before it, and the last one is the set that the
+    /// heads name.
     pub fn set_keyset_chain(&mut self, chain: Vec<Vec<u8>>) -> Result<(), Error> {
-        let mut epoch = 0u64;
-        let mut last = None;
-
+        let mut last: Option<LogKeySet<'_>> = None;
         for signed in &chain {
-            let (set, _) = LogKeySet::parse(signed)?;
-            if set.keyset_epoch <= epoch {
-                return Err(Error::Malformed);
-            }
-
-            epoch = set.keyset_epoch;
-            last = Some(set.hash()?);
+            // DIS-064, DIS-065: each client takes a set of the next epoch
+            // alone, under the signers of the set before it.
+            last = Some(match &last {
+                Some(before) => before.rotate(signed).map_err(|_| Error::Malformed)?,
+                None => LogKeySet::parse(signed)?.0,
+            });
         }
 
-        if last.is_some_and(|hash| hash != self.keyset_hash) {
+        let newest = last.map(|set| set.hash()).transpose()?;
+        if newest.is_some_and(|hash| hash != self.keyset_hash) {
             return Err(Error::Malformed);
         }
 
@@ -3503,6 +3502,44 @@ mod tests {
     }
 
     #[test]
+    fn a_key_set_chain_with_a_gap_starts_no_directory() {
+        let mut rng = Rng(36);
+        let (old, genesis) = keys();
+        let public: Vec<_> = old
+            .signers
+            .iter()
+            .map(|signer| signer.verifying_key().to_bytes())
+            .collect();
+
+        // The signers of the genesis set sign a set of their own keys two
+        // epochs later.
+        let set = LogKeySet {
+            keyset_epoch: 3,
+            keys: public.iter().map(|key| &key[..]).collect(),
+        };
+        let mut far = vec![0u8; KEYSET_LEN];
+        let used = set.encode(&mut far).unwrap();
+        far.truncate(used);
+
+        let preimage = set.rotation_preimage().unwrap();
+        let mut signed = far.clone();
+        signed.push(2);
+        for (index, signer) in old.signers.iter().enumerate().take(2) {
+            signed.push(index as u8);
+            signed.extend_from_slice(&signer.sign(&preimage, &mut rng).unwrap().to_bytes());
+        }
+
+        let keys = DirectoryKeys { keyset: far, ..old };
+        let mut dir = Directory::new(keys, DIRECTORY_EPOCH, ascii_profile).unwrap();
+
+        // DIS-065: a client takes a step of one epoch alone.
+        assert_eq!(
+            dir.set_keyset_chain(vec![genesis, signed]),
+            Err(Error::Malformed)
+        );
+    }
+
+    #[test]
     fn a_reader_follows_a_signed_key_set_rotation_and_reads_a_stale_head_as_degraded() {
         use crate::directory::CLOCK_SKEW;
         use crate::discovery::{reader, TREE_HEAD_FRESHNESS};
@@ -3542,6 +3579,19 @@ mod tests {
             dir.set_keyset_chain(vec![genesis.clone()]),
             Err(Error::Malformed)
         );
+
+        // DIS-064: the signers of the set before it sign each later set.
+        let mut forged = signed.clone();
+        if let Some(last) = forged.last_mut() {
+            *last ^= 1;
+        }
+        let mut first = signed[KEYSET_LEN..].to_vec();
+        first.splice(0..0, genesis.iter().copied());
+        assert_eq!(
+            dir.set_keyset_chain(vec![first.clone(), forged]),
+            Err(Error::Malformed)
+        );
+        dir.set_keyset_chain(vec![first, signed.clone()]).unwrap();
         dir.set_keyset_chain(vec![signed]).unwrap();
         dir.tick(T0, &mut rng).unwrap();
         let pins = dirclient::DirectoryPins {

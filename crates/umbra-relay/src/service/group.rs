@@ -112,15 +112,14 @@ pub struct GroupService {
     /// the end of a circuit reads its own queues alone. An entry can name a
     /// queue that the circuit holds no more.
     touched: BTreeMap<CircuitKey, BTreeSet<[u8; 32]>>,
-    /// The bytes of the records that the group queues hold. Each fresh
-    /// record adds to it, and the sweep counts it again, thus a record that
-    /// left counts until the next sweep.
+    /// The bytes of the records that the group queues hold. The sweep counts
+    /// them again, thus a record that expires counts until that sweep.
     held_bytes: usize,
 }
 
 /// The bytes of group records that one relay holds in memory. A post above
-/// the bound gets `BUSY`. With no bound, each `GNEW` adds `GROUP_QUEUE_QUOTA`
-/// to the memory that a party can fill.
+/// the bound gets `BUSY` (`NET-383`). With no bound, each `GNEW` adds
+/// `GROUP_QUEUE_QUOTA` to the memory that a party can fill.
 pub const GROUP_RECORDS_MAX: usize = 256 << 20;
 
 /// The `GMSG` of one record, in the bucket that the record length gives.
@@ -313,10 +312,15 @@ impl GroupService {
                 }
 
                 // WIR-374: a post carries no admission.
+                let before = served.queue.bytes();
                 let posted = served.queue.post(command.payload, now)?;
 
                 if posted.fresh {
-                    self.held_bytes = self.held_bytes.saturating_add(payload.len());
+                    // NET-247: a post can erase older records of its queue.
+                    self.held_bytes = self
+                        .held_bytes
+                        .saturating_sub(before)
+                        .saturating_add(served.queue.bytes());
 
                     self.changes.push(StoreChange::GroupRecord {
                         group_queue_id,
@@ -538,6 +542,7 @@ impl GroupService {
                 // NET-244, NET-245: the records, the notifiers, and the
                 // identifier leave together.
                 if let Some(served) = self.served.remove(&group_queue_id) {
+                    self.held_bytes = self.held_bytes.saturating_sub(served.queue.bytes());
                     drop(served.queue.delete());
                 }
 
@@ -1370,6 +1375,36 @@ mod tests {
             ),
             Err(Reject::Rejected)
         );
+    }
+
+    #[test]
+    fn a_record_that_the_quota_or_a_deletion_erased_counts_no_more() {
+        let (mut relay, id, _, write, own) = opened(1_000);
+        let mut post = vec![0u8; Bucket::B3.group_record()];
+        post[0] = umbra_wire::group::record::VERSION;
+        post[1] = 0x01;
+
+        // One post each minute stays under `GROUP_POST_RATE`.
+        let count = umbra_queue::params::GROUP_QUEUE_QUOTA / post.len() + 3;
+        for index in 0..count {
+            post[2..10].copy_from_slice(&(index as u64).to_be_bytes());
+            let at = 1_000 + 60 * index as u64;
+            relay
+                .send(CIRCUIT, GroupCmd::Gpost, id, &post, &write, at)
+                .unwrap();
+        }
+
+        // NET-247: the quota erased the oldest records. Before this, they
+        // counted until the next sweep.
+        let held = relay.service.served[&id].queue.bytes();
+        assert!(held < count * post.len());
+        assert_eq!(relay.service.held_bytes, held);
+
+        let at = 1_000 + 60 * count as u64;
+        relay
+            .send(CIRCUIT, GroupCmd::Gdel, id, &[], &own, at)
+            .unwrap();
+        assert_eq!(relay.service.held_bytes, 0);
     }
 
     #[test]

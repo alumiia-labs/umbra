@@ -494,11 +494,12 @@ impl Inbound {
     /// `WIR-113`). The caller gives the point back to
     /// [`Inbound::acknowledged`] after the command left.
     pub fn acknowledge(
-        &self,
+        &mut self,
         relay_session_pk: &[u8; 32],
         corr_id: [u8; 16],
         now: u64,
     ) -> Result<Option<(AckPoint, Vec<u8>)>, Error> {
+        self.cursor.settle_clock(now);
         let Some(point) = self.cursor.ack_point(now) else {
             return Ok(None);
         };
@@ -519,9 +520,10 @@ impl Inbound {
         self.cursor.acknowledged(point);
     }
 
-    /// Starts the hole timer again after a clock movement at `from`.
-    pub fn restart_hole(&mut self, from: u64) {
-        self.cursor.restart_hole(from);
+    /// Starts each duration of the cursor again after a clock movement at
+    /// `now` (`SCP-019`). The result says whether the stored form changed.
+    pub fn clock_moved(&mut self, now: u64) -> bool {
+        self.cursor.clock_moved(now)
     }
 }
 
@@ -1055,7 +1057,7 @@ impl PairwiseChannel {
 
     /// The `ACK` that the cursor offers at `now`, with its point.
     pub fn acknowledge(
-        &self,
+        &mut self,
         relay_session_pk: &[u8; 32],
         corr_id: [u8; 16],
         now: u64,
@@ -1068,20 +1070,22 @@ impl PairwiseChannel {
         self.inbound.acknowledged(point);
     }
 
-    /// Starts the hole timer of each inbound queue again after a clock
-    /// movement at `from`.
-    pub fn restart_hole(&mut self, from: u64) {
-        self.inbound.restart_hole(from);
+    /// Starts each duration of the ratchet and of each inbound queue again
+    /// after a clock movement at `now` (Part 1 `SCP-019`, `SCP-021`). The
+    /// result says whether the stored form changed.
+    pub fn clock_moved(&mut self, now: u64) -> bool {
+        let mut changed = self.ratchet.clock_moved(now);
+        changed |= self.inbound.clock_moved(now);
         if let Some(previous) = self.previous.as_mut() {
-            previous.restart_hole(from);
+            changed |= previous.clock_moved(now);
         }
+        changed
     }
 
-    /// Starts the age of each skipped key of the ratchet again after a
-    /// clock movement at `now` (Part 1 `SCP-019`, `SCP-021`). The result
+    /// Drops each skipped key older than `SKIP_TTL` (`CRY-153`). The result
     /// says whether the stored form changed.
-    pub fn clock_moved(&mut self, now: u64) -> bool {
-        self.ratchet.clock_moved(now)
+    pub fn prune(&mut self, now: u64) -> bool {
+        self.ratchet.prune(now)
     }
 
     /// The count of skipped keys that the ratchet holds (Part 5 §5.5.4).
@@ -1098,13 +1102,13 @@ impl PairwiseChannel {
     /// The `ACK` of the inbound queue `queue` that the cursor offers at
     /// `now`, with its point.
     pub fn acknowledge_on(
-        &self,
+        &mut self,
         queue: &[u8; 32],
         relay_session_pk: &[u8; 32],
         corr_id: [u8; 16],
         now: u64,
     ) -> Result<Option<(AckPoint, Vec<u8>)>, Error> {
-        let inbound = self.inbound_on(queue).ok_or(Error::NoPath)?;
+        let inbound = self.inbound_on_mut(queue).ok_or(Error::NoPath)?;
         inbound.acknowledge(relay_session_pk, corr_id, now)
     }
 

@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 use super::{
     conversation_of, info_of, msg_ref, outbox_row, own_pending_key, stored_message, sync::Synced,
     Client, Outgoing, DELETE_RATE_LIMIT, INCOMING, LAST_DELETE_SETTING, MESSAGE_PREFIX, OUTBOX,
-    OUTGOING, PENDING, PENDING_ROW_LEN, REF_ORPHAN_MAX, SETTINGS,
+    OUTGOING, PENDING, PENDING_ROW_LEN, REF_ORPHAN_MAX, REF_ORPHAN_TTL, SETTINGS,
 };
 use crate::{ConversationId, Delivery, Error, Event, MsgRef};
 
@@ -55,10 +55,36 @@ fn count_key(device: &DeviceId) -> Vec<u8> {
 /// sent (`DEV-126`).
 pub(super) struct OwnDeletion {
     conversation: ConversationId,
-    /// The device that sent it, which `DEV-119` counts.
-    source: DeviceId,
-    is_group: bool,
+    /// The device that sent it, which `DEV-119` counts. A held row of an
+    /// earlier build names none.
+    source: Option<DeviceId>,
     targets: Vec<[u8; 16]>,
+}
+
+/// The deletion for the devices of the user that `app` is, or none for each
+/// other record.
+pub(super) fn own_deletion(
+    conversation: ConversationId,
+    app: &[u8],
+    from_user: bool,
+    source: Option<DeviceId>,
+) -> Option<OwnDeletion> {
+    if !from_user {
+        return None;
+    }
+
+    let parsed = AppMessage::parse(app, Channel::Pairwise).ok()?;
+    if parsed.kind != AppKind::Delete {
+        return None;
+    }
+
+    let body = DeleteBody::parse(parsed.body).ok()?;
+
+    (body.scope == DeleteScope::OwnDevices).then_some(OwnDeletion {
+        conversation,
+        source,
+        targets: body.targets,
+    })
 }
 
 /// Takes each deletion for the devices of the user out of a batch of
@@ -67,19 +93,9 @@ pub(super) fn split_own_deletions(synced: Vec<Synced>) -> (Vec<Synced>, Vec<OwnD
     let mut kept = Vec::with_capacity(synced.len());
     let mut deletions = Vec::new();
     for record in synced {
-        let targets = AppMessage::parse(&record.app, Channel::Pairwise)
-            .ok()
-            .filter(|parsed| parsed.kind == AppKind::Delete && record.from_user)
-            .and_then(|parsed| DeleteBody::parse(parsed.body).ok())
-            .filter(|body| body.scope == DeleteScope::OwnDevices)
-            .map(|body| body.targets);
-        match targets {
-            Some(targets) => deletions.push(OwnDeletion {
-                conversation: record.conversation,
-                source: record.origin.0,
-                is_group: record.is_group,
-                targets,
-            }),
+        let source = Some(record.origin.0);
+        match own_deletion(record.conversation, &record.app, record.from_user, source) {
+            Some(deletion) => deletions.push(deletion),
             None => kept.push(record),
         }
     }
@@ -399,8 +415,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     /// Removes the targets of each deletion for the devices of this user
     /// that [`split_own_deletions`] took out of a batch of another device of
     /// the set. The caller stores the other records of the batch first. A
-    /// pairwise target that did not arrive yet waits in the pending
-    /// reference table, and its arrival takes it (`DEV-093`).
+    /// target that did not arrive yet waits in the pending reference table,
+    /// and its arrival takes it (`DEV-093`).
     pub(super) fn take_own_deletions<R: CryptoRng + ?Sized>(
         &mut self,
         deletions: Vec<OwnDeletion>,
@@ -418,15 +434,14 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 let row = open.store.row_id(TableId::MESSAGE, &natural);
                 if open.store.get(TableId::MESSAGE, &row)?.is_some() {
                     gone.push((deletion.conversation, MsgRef(row)));
-                } else if !holds && !deletion.is_group {
-                    // A group target waits under the rules of its group.
+                } else if !holds {
                     waiting.push((deletion.conversation, natural, reference));
                 }
             }
         }
 
-        for deletion in &deletions {
-            self.count_deletion(&deletion.source, rng)?;
+        for source in deletions.iter().filter_map(|deletion| deletion.source) {
+            self.count_deletion(&source, rng)?;
         }
 
         self.pend_own_deletions(&waiting, now_ms, rng)?;
@@ -505,6 +520,64 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         Ok(batch.commit()?)
+    }
+
+    /// Whether a deletion of the user from another device waits for the
+    /// message `msg_id` (`DEV-093`). An entry above `REF_ORPHAN_TTL` counts
+    /// for nothing (`DEV-095`).
+    pub(super) fn own_deletion_waits(
+        &self,
+        conversation: ConversationId,
+        msg_id: &[u8; 16],
+        now_ms: u64,
+    ) -> Result<bool, Error> {
+        let open = self.open_ref()?;
+        let reference = msg_ref(&open.device_set_key, msg_id);
+        let natural = [conversation.0.as_slice(), &reference].concat();
+        let row = open.store.row_id(PENDING, &own_pending_key(&natural));
+        let Some(entry) = open.store.get(PENDING, &row)? else {
+            return Ok(false);
+        };
+
+        let at = entry
+            .get(32..PENDING_ROW_LEN)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_be_bytes)
+            .ok_or(Error::Integrity)?;
+
+        Ok((now_ms / 1_000).saturating_sub(at) < REF_ORPHAN_TTL)
+    }
+
+    /// Removes the group message that the synced record `app` of the user
+    /// stored, when its deletion came first (`DEV-093`). The record applies
+    /// before this call, thus the device that owns the channels still posts
+    /// it, and the other members keep their copies.
+    pub(super) fn drop_deleted_group_record(
+        &mut self,
+        conversation: ConversationId,
+        app: &[u8],
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let parsed = AppMessage::parse(app, Channel::Group)?;
+        if !self.own_deletion_waits(conversation, &parsed.msg_id, now_ms)? {
+            return Ok(());
+        }
+
+        let open = self.open_ref()?;
+        let reference = msg_ref(&open.device_set_key, &parsed.msg_id);
+        let natural = [conversation.0.as_slice(), &reference].concat();
+        let message = MsgRef(open.store.row_id(TableId::MESSAGE, &natural));
+        if open.store.get(TableId::MESSAGE, &message.0)?.is_none() {
+            return Ok(());
+        }
+
+        self.delete_if_held(&message)?;
+        self.events.push_back(Event::Deleted {
+            conversation,
+            message,
+        });
+
+        Ok(())
     }
 
     fn roster_epoch(&self) -> Result<u64, Error> {

@@ -69,6 +69,14 @@ pub const RATE_DAY_SLOTS: u32 = 24;
 pub const REKEY_RATE_DAY: u32 = 4;
 /// `KEY_REQUEST_RATE`, epoch requests for one group in one day.
 pub const KEY_REQUEST_RATE: u32 = 8;
+/// `SNAPSHOT_POSTER_RATE`: the snapshot requests of one member that an
+/// admin answers in one day. An honest member asks once in a day.
+pub const SNAPSHOT_POSTER_RATE: u32 = 2;
+/// The epochs that the key requests of one member take in turn at most.
+pub const LACKED_EPOCHS_MAX: usize = 4;
+/// `GKEY_HOLD`, in seconds: the time in which a member asks for each of
+/// [`LACKED_EPOCHS_MAX`] epochs, at one request in each slot.
+pub const GKEY_HOLD: u64 = LACKED_EPOCHS_MAX as u64 * GROUP_SLOT;
 /// `POLL_GROUP_MAX`.
 pub const POLL_GROUP_MAX: usize = 100;
 /// `MENTION_MAX`.

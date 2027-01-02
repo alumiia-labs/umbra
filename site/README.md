@@ -34,8 +34,8 @@ alone, because the host answers each unknown path with that one file.
 
 The two pages take the look of a full view of the app (`Ui.kt`,
 `Widgets.kt`, `Theme.kt`). They take the warm white ground, the mark on the
-sage tile of `BrandHero`, and the sizes of `Headline`. The app has a light
-form alone, thus so have the pages.
+sage tile of `BrandHero`, and the sizes of `Headline`. The app also
+has a dark form. The pages have the light form alone.
 
 The font is DM Sans; the app itself sets its text in Roboto, and the
 wordmark is Jost. The font file is a subset of the variable file of the

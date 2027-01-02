@@ -1,6 +1,7 @@
 package com.alumiialabs.umbra
 
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -80,5 +81,23 @@ class DeliveryService : Service() {
         fun stop(context: Context) {
             context.stopService(Intent(context, DeliveryService::class.java))
         }
+    }
+}
+
+/**
+ * Starts the watch of a locked client in Direct mode after a restart of the
+ * device and after an update of the app (`NTF-156`). The platform starts no
+ * service again after either one. It permits a `specialUse` service to start
+ * from these two events.
+ */
+class WatchStarter : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val isStart = intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        if (!isStart || !Core.wantsWatch(context)) return
+
+        // With the alerts of the app off, the watch can show nothing.
+        if (!Notifier.mayPost(context)) return
+
+        if (!DeliveryService.start(context)) Notifier.locked(context)
     }
 }

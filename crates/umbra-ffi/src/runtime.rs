@@ -158,6 +158,9 @@ pub enum Command {
     /// The chains of the circuits of the group task and of the transfer
     /// task, whose relays the chains of this run put last (`NET-310`).
     OtherChains(Vec<[[u8; 32]; 3]>),
+    /// The link-fault reports of a transfer run or of a group run, which
+    /// this run sends (`ATT-119`, `GRP-197`).
+    Faults(Box<LinkFaults>),
     /// Sets the privacy mode of the conversation of a contact (Part 3
     /// §3.9, `NET-028`).
     SetClass {
@@ -388,6 +391,19 @@ impl Persist for NoStore {
     }
 }
 
+/// The kind of a command that sets up a contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setup {
+    /// An invitation link of this device.
+    Invitation,
+    /// The invitation or the accept of a device link.
+    Device,
+    /// An accept of the invitation of a contact.
+    Accept,
+    /// A hello to a rendezvous queue.
+    Hello,
+}
+
 /// What the runtime tells the application.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Update {
@@ -571,9 +587,10 @@ pub enum Update {
     /// No path took the record with this tag: the node could not seal it
     /// or holds no channel for it (`IMP-074`).
     Unsent(u64),
-    /// The node refused an invitation command. A bundle that does not parse
-    /// gives this update, and the runtime stays up.
-    Refused,
+    /// The node refused an invitation, an accept, or a hello, or no relay
+    /// took it. A bundle that does not parse gives this update, and the
+    /// runtime stays up.
+    Refused(Setup),
     /// The run ended.
     Offline(Ended),
 }
@@ -828,6 +845,16 @@ impl Resends {
         false
     }
 
+    /// Starts each wait for an answer again at `now`, after a clock movement
+    /// (`SCP-019`).
+    fn clock_moved(&mut self, now: u64) {
+        for held in self.held.values_mut() {
+            if let Some(at) = &mut held.again_at {
+                *at = now.saturating_add(answer_wait(held.arq.attempts()));
+            }
+        }
+    }
+
     /// Each record whose send took no answer of a relay until `now`, neither
     /// a `QUOTA` nor a `NACK`, waits for a slot, the oldest send first.
     fn unanswered(&mut self, now: u64) {
@@ -885,52 +912,44 @@ const CARRIED_WAIT: Duration = Duration::from_secs(600);
 
 /// A monotonic source that runs while the device sleeps. `Instant` stops
 /// in a suspend on Linux and Android, and a night of sleep then reads as a
-/// clock movement; `/proc/uptime` counts the suspend, as `CLOCK_BOOTTIME`
-/// does. A platform with no such file falls back to `Instant`.
+/// clock movement. `CLOCK_BOOTTIME` counts the suspend. Android denies
+/// `/proc/uptime` to an app, thus the clock comes from the system call. A
+/// platform with no such clock falls back to `Instant`.
 #[derive(Clone, Copy)]
 struct AwakeClock {
     instant: tokio::time::Instant,
-    uptime: Option<u64>,
+    since_boot: Option<Duration>,
 }
 
 impl AwakeClock {
-    /// The time since the start of the system, in milliseconds.
-    fn uptime() -> Option<u64> {
-        let text = std::fs::read_to_string("/proc/uptime").ok()?;
-        Self::uptime_millis(&text)
+    /// The time since the start of the system, with the time of each sleep.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn since_boot() -> Option<Duration> {
+        let time = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let seconds = u64::try_from(time.tv_sec).ok()?;
+        let nanos = u32::try_from(time.tv_nsec).ok()?;
+
+        Some(Duration::new(seconds, nanos))
     }
 
-    /// Whole seconds alone would count a second at each change of the
-    /// digit, thus a client could lock one second before its idle time.
-    fn uptime_millis(text: &str) -> Option<u64> {
-        let first = text.split_whitespace().next()?;
-        let (whole, part) = first.split_once('.').unwrap_or((first, ""));
-        let seconds: u64 = whole.parse().ok()?;
-
-        // The first three digits of the part, with a zero for each one
-        // that the file does not give.
-        let mut digits = [b'0'; 3];
-        for (digit, byte) in digits.iter_mut().zip(part.bytes()) {
-            *digit = byte;
-        }
-        let millis: u64 = std::str::from_utf8(&digits).ok()?.parse().ok()?;
-
-        seconds.checked_mul(1000)?.checked_add(millis)
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn since_boot() -> Option<Duration> {
+        None
     }
 
     fn now() -> Self {
         AwakeClock {
             instant: tokio::time::Instant::now(),
-            uptime: Self::uptime(),
+            since_boot: Self::since_boot(),
         }
     }
 
     /// The seconds since `self`, and whether the source of that count runs
-    /// while the device sleeps. A file that did not read at one of the two
-    /// times gives the count of `Instant`, which no sleep moves.
+    /// while the device sleeps. A platform with no clock since boot gives
+    /// the count of `Instant`, which no sleep moves.
     fn elapsed(&self) -> (u64, bool) {
-        match (self.uptime, Self::uptime()) {
-            (Some(then), Some(now)) => (now.saturating_sub(then) / 1000, true),
+        match (self.since_boot, Self::since_boot()) {
+            (Some(then), Some(now)) => (now.saturating_sub(then).as_secs(), true),
             _ => (self.instant.elapsed().as_secs(), false),
         }
     }
@@ -1229,11 +1248,15 @@ struct Run {
     report_handles: BTreeSet<u64>,
     tags: Tags,
     resends: Resends,
+    /// The handle of each invitation, accept, and hello of the user, for
+    /// the update of its refusal.
+    contact_handles: BTreeMap<u64, Setup>,
     device_invites: BTreeSet<u64>,
     ended_invites: BTreeSet<u64>,
     is_foreground: bool,
     next_rotation_check: tokio::time::Instant,
-    carried: Option<(CoverSlot, tokio::time::Instant)>,
+    /// The number of the record that carries a batch, and the end of its wait.
+    carried: Option<(u64, tokio::time::Instant)>,
     last_faults: LinkFaults,
     clock_seen: Option<(i64, bool)>,
     circuit_clock: CircuitClock,
@@ -1338,11 +1361,12 @@ impl Run {
         let offered = digest
             .as_ref()
             .map(|(contact, app)| (contact, app.as_slice()));
-        if let Ok(slot @ (CoverSlot::Receipt | CoverSlot::Digest)) =
+        if let Ok(CoverSlot::Receipt | CoverSlot::Digest) =
             self.node
                 .on_cover_slot(self.is_foreground, given, offered, now, &mut self.rng)
         {
-            self.carried = Some((slot, deadline_after(CARRIED_WAIT)));
+            let serial = self.node.carried_serial();
+            self.carried = Some((serial, deadline_after(CARRIED_WAIT)));
         }
     }
 
@@ -1358,6 +1382,7 @@ impl Run {
             .is_some_and(|seen| clock_stepped(seen, offset))
         {
             self.node.clock_moved(now);
+            self.resends.clock_moved(now);
             let _ = self.updates.send(Update::ClockMoved);
         }
         self.clock_seen = Some(offset);
@@ -1536,7 +1561,11 @@ impl Run {
             }
             ClientEvent::LinkFault { sealed, .. } => Update::LinkFault(sealed),
             // The contact follows flight 1 of the addressee.
-            ClientEvent::HelloSent { .. } | ClientEvent::AdmissionAsked { .. } => return None,
+            ClientEvent::HelloSent { handle } => {
+                self.contact_handles.remove(&handle);
+                return None;
+            }
+            ClientEvent::AdmissionAsked { .. } => return None,
             ClientEvent::NotifyKey {
                 recipient_id,
                 relay_ntf_pk,
@@ -1565,8 +1594,8 @@ impl Run {
             // batch, and the store erases it. An answer that names no
             // batch of this run, as one that came past `CARRIED_WAIT`,
             // erases nothing.
-            ClientEvent::Carried { slot } => {
-                if self.carried.is_some_and(|(held, _)| held == slot) {
+            ClientEvent::Carried { slot, serial } => {
+                if self.carried.is_some_and(|(held, _)| held == serial) {
                     self.carried = None;
                     match slot {
                         CoverSlot::Receipt => self.persist.receipt_sent(),
@@ -1674,9 +1703,15 @@ impl Run {
                     None if self.report_handles.remove(&handle) => {
                         Update::ReportQueueRefused(Some(reason))
                     }
-                    // The store holds the group as one that waits for
-                    // its notify queue, and only this update ends that.
-                    None => Update::NotifyRefused(self.notify_tags.remove(&handle)?),
+                    // No relay made the queue of the contact setup, or no
+                    // relay took its hello.
+                    None if self.device_invites.remove(&handle) => Update::Refused(Setup::Device),
+                    None => match self.contact_handles.remove(&handle) {
+                        Some(setup) => Update::Refused(setup),
+                        // The store holds the group as one that waits for
+                        // its notify queue, and only this update ends that.
+                        None => Update::NotifyRefused(self.notify_tags.remove(&handle)?),
+                    },
                 },
             },
         };
@@ -1708,25 +1743,24 @@ impl Run {
             Command::Foreground(_)
             | Command::Wake
             | Command::Challenges { .. }
-            | Command::OtherChains(_) => {}
+            | Command::OtherChains(_)
+            | Command::Faults(_) => {}
             Command::SetClass { contact, class } => self.node.set_contact_class(&contact, class),
             Command::Invite => {
-                if self.node.invite_link(&mut self.rng).is_err() {
-                    let _ = self.updates.send(Update::Refused);
-                }
+                let invited = self.node.invite_link(&mut self.rng);
+                self.hold_contact_handle(Setup::Invitation, invited);
             }
             Command::InviteDevice => match self.node.invite_device(&mut self.rng) {
                 Ok(handle) => {
                     self.device_invites.insert(handle);
                 }
                 Err(_) => {
-                    let _ = self.updates.send(Update::Refused);
+                    let _ = self.updates.send(Update::Refused(Setup::Device));
                 }
             },
             Command::AcceptDevice(bundle) => {
-                if self.node.accept_device(bundle, &mut self.rng).is_err() {
-                    let _ = self.updates.send(Update::Refused);
-                }
+                let accepted = self.node.accept_device(bundle, &mut self.rng);
+                self.hold_contact_handle(Setup::Device, accepted);
             }
             // DEV-290: a link that ended retires its sync invitation.
             // A queue whose handshake finished holds no half, and the
@@ -1743,9 +1777,7 @@ impl Run {
                 } else {
                     self.node.accept(given, &mut self.rng)
                 };
-                if accepted.is_err() {
-                    let _ = self.updates.send(Update::Refused);
-                }
+                self.hold_contact_handle(Setup::Accept, accepted);
             }
             Command::Verify(contact) => {
                 if self
@@ -1874,7 +1906,7 @@ impl Run {
                 token,
             } => {
                 let epoch = umbra_core::abuse::epoch_number(now);
-                let _ = self.node.hello(
+                let asked = self.node.hello(
                     &entry_pk,
                     &rendezvous,
                     &profile,
@@ -1882,7 +1914,18 @@ impl Run {
                     token.as_deref(),
                     &mut self.rng,
                 );
+                self.hold_contact_handle(Setup::Hello, asked);
             }
+        }
+    }
+
+    /// Holds the handle that the node gave for a contact setup, or tells
+    /// the client that the node refused it.
+    fn hold_contact_handle(&mut self, setup: Setup, given: Result<u64, umbra_core::Error>) {
+        if let Ok(handle) = given {
+            self.contact_handles.insert(handle, setup);
+        } else {
+            let _ = self.updates.send(Update::Refused(setup));
         }
     }
 
@@ -2006,7 +2049,7 @@ pub async fn run_client(
     // answer, thus a run that ends before it leaves the batch there. While
     // one waits, no slot asks the store for a second one: the store names
     // the batch of its last answer alone.
-    let carried: Option<(CoverSlot, tokio::time::Instant)> = None;
+    let carried: Option<(u64, tokio::time::Instant)> = None;
 
     let last_faults = LinkFaults::default();
 
@@ -2034,6 +2077,7 @@ pub async fn run_client(
         report_handles,
         tags,
         resends,
+        contact_handles: BTreeMap::new(),
         device_invites,
         ended_invites,
         is_foreground,
@@ -2148,6 +2192,10 @@ pub async fn run_client(
                 }
                 Some(Command::OtherChains(chains)) => {
                     run.node.set_other_chains(chains);
+                    Vec::new()
+                }
+                Some(Command::Faults(faults)) => {
+                    run.node.faults_mut().absorb(*faults);
                     Vec::new()
                 }
                 Some(Command::Wake) => {
@@ -2276,15 +2324,20 @@ pub async fn run_client(
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
-    fn the_uptime_reads_in_milliseconds() {
-        assert_eq!(AwakeClock::uptime_millis("5.99 12.00\n"), Some(5990));
-        assert_eq!(AwakeClock::uptime_millis("6.00 12.00\n"), Some(6000));
-        assert_eq!(AwakeClock::uptime_millis("350735.4 1.0"), Some(350_735_400));
-        assert_eq!(AwakeClock::uptime_millis("7"), Some(7000));
-        assert_eq!(AwakeClock::uptime_millis("7.1234"), Some(7123));
-        assert_eq!(AwakeClock::uptime_millis("7.x"), None);
-        assert_eq!(AwakeClock::uptime_millis(""), None);
+    fn the_idle_time_counts_on_the_clock_since_boot() {
+        let boot = AwakeClock::since_boot().unwrap();
+
+        // IMP-119: a sleep moves the clock since boot and not `Instant`. An
+        // action at the start of the system shows which one counts.
+        let clock = AwakeClock {
+            instant: tokio::time::Instant::now(),
+            since_boot: Some(Duration::ZERO),
+        };
+        let (idle, counts_sleep) = clock.elapsed();
+        assert!(counts_sleep);
+        assert!(idle >= boot.as_secs());
     }
 
     #[test]

@@ -115,6 +115,10 @@ const MUTABLE_HELD: usize = 65_536;
 /// The winners above `MUTABLE_HELD` before a trim.
 const MUTABLE_SLACK: usize = 4_096;
 
+/// The highest `lamport` that a count of writes can reach. A value above it
+/// would leave a device no next one for its own writes.
+const LAMPORT_MAX: u64 = u64::MAX / 2;
+
 /// The sync state of one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncEngine {
@@ -185,6 +189,21 @@ impl SyncEngine {
         self.counter
     }
 
+    /// The Lamport counter of this device (`DEV-275`).
+    pub fn lamport(&self) -> u64 {
+        self.lamport
+    }
+
+    /// The snapshot of a link holds the state at `lamport` of the device
+    /// that owns the channels, thus the first write of this device goes
+    /// above it (`DEV-364`). A value that no count of writes reaches is a
+    /// fault, and the first record of that device then seeds the counter.
+    pub fn start_lamport_at(&mut self, lamport: u64) {
+        if lamport <= LAMPORT_MAX {
+            self.lamport = self.lamport.max(lamport);
+        }
+    }
+
     /// The watermarks, which a backup and an archive carry (`DEV-019`).
     pub fn watermarks(&self) -> &Watermarks {
         &self.watermarks
@@ -244,8 +263,7 @@ impl SyncEngine {
     /// value would else be the counter of each later write of each device,
     /// and no write would win over another.
     ///
-    /// The bound is relative to this device. A device that the owner of the
-    /// channels linked late starts at zero, and a device that was behind
+    /// The bound is relative to this device. A device that was behind
     /// stays behind. Thus a value that the owner took in two steps can be
     /// more than one bound above such a device. Each record of the set
     /// reaches such a device through the owner (`DEV-308`), which applied
@@ -254,10 +272,8 @@ impl SyncEngine {
     /// that value. Without that, the device would reject each record of the
     /// owner permanently.
     fn take_lamport(&self, source: &DeviceId, lamport: u64) -> Result<u64, Error> {
-        // No count of writes reaches the top half of the range. A value
-        // there from an owner with a fault would leave no next counter, and
-        // each later write of this device would fail.
-        if lamport > u64::MAX / 2 {
+        // A value above the maximum comes from an owner with a fault.
+        if lamport > LAMPORT_MAX {
             return Err(Error::Unverified);
         }
 
@@ -1400,6 +1416,34 @@ mod tests {
         assert_eq!(again.owner, None);
         again.set_owner(Some(PHONE));
         assert_eq!(again, tablet);
+    }
+
+    #[test]
+    fn a_first_write_of_a_new_device_wins_over_the_state_of_its_snapshot() {
+        let mut phone = SyncEngine::new(PHONE, &[TABLET]).unwrap();
+        for value in [b"a", b"b", b"c"] {
+            phone
+                .publish_mutable(1, b"conversation", value, [1; 16], 10)
+                .unwrap();
+        }
+
+        // DEV-364: the snapshot carries the counter of the phone.
+        let mut tablet = SyncEngine::new(TABLET, &[PHONE]).unwrap();
+        tablet.set_owner(Some(PHONE));
+        tablet.start_lamport_at(phone.lamport());
+        let first = tablet
+            .publish_mutable(1, b"conversation", b"d", [7; 16], 11)
+            .unwrap();
+        assert!(matches!(
+            phone.receive(&TABLET, &first.body, 12).unwrap(),
+            Taken::Mutable { .. }
+        ));
+
+        // No value goes back, and none leaves the device no next one.
+        let held = tablet.lamport();
+        tablet.start_lamport_at(1);
+        tablet.start_lamport_at(u64::MAX);
+        assert_eq!(tablet.lamport(), held);
     }
 
     #[test]

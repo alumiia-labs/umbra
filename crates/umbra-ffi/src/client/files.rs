@@ -425,9 +425,6 @@ pub(super) fn fetchable(body: &[u8]) -> Option<FileDescriptor> {
     (is_in_reach && names_each).then_some(descriptor)
 }
 
-/// The state row of a file that a contact sent, and its descriptor when
-/// its download starts at once: at most `limit` bytes of padded size
-/// (`IMP-163`). A larger file waits for a tap (`IMP-167`).
 /// The state of a file as a backup or a link snapshot carries it
 /// (`IDN-186`): the bytes stay on this device, thus a file that another
 /// device can fetch waits for a tap there, and each other file failed.
@@ -441,6 +438,9 @@ pub(super) fn carried_state(row: &mut [u8]) {
     }
 }
 
+/// The state row of a file that a contact sent, and its descriptor when
+/// its download starts at once: at most `limit` bytes of padded size
+/// (`IMP-163`). A larger file waits for a tap (`IMP-167`).
 pub(super) fn incoming_state_row(body: &[u8], limit: u64) -> (Vec<u8>, Option<FileDescriptor>) {
     let extras = FileExtras::of_body(body);
     match fetchable(body) {

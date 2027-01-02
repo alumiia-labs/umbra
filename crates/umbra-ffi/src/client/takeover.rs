@@ -61,11 +61,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         let mut writes = Vec::new();
         for conversation in self.group_conversations()? {
             // A group that no longer holds the member takes no re-key, and
-            // its clock would not clear. A group that does not open is owed.
-            if self.group_closed(conversation).unwrap_or(false) {
-                continue;
-            }
-
+            // its clock would not clear. A group that does not open is owed,
+            // and so is a closed one (`GRP-446`).
             let active = self.group_of(conversation).map_or(true, |group| {
                 group
                     .roster()

@@ -34,8 +34,8 @@ use umbra_crypto::hex;
 use crate::{
     clock::unix_now,
     intake::{
-        answer, check_join, head_end, parse_head, AsTable, Caller, Head, Limiter, HEAD_MAX,
-        INBOX_MAX, REQUEST_MAX,
+        address_of, answer, check_join, head_end, parse_head, AsTable, Caller, Head, Limiter,
+        HEAD_MAX, INBOX_MAX, INBOX_PER_ADDRESS, REQUEST_MAX,
     },
 };
 
@@ -194,13 +194,38 @@ async fn reach(intake: &Intake, caller: Ipv4Addr, port: &str) -> Vec<u8> {
     )
 }
 
-/// The count of the requests in the inbox.
-fn inbox_count(inbox: &Path) -> usize {
-    std::fs::read_dir(inbox).map_or(usize::MAX, |entries| {
-        entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|end| end == "request"))
-            .count()
+/// The files of the requests in the inbox, or none when it does not read.
+fn waiting_in(inbox: &Path) -> Option<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(inbox).ok()?;
+    let files = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|end| end == "request"))
+        .collect();
+    Some(files)
+}
+
+/// The refusal of a new relay at `address` when the inbox has no room for
+/// it (`REL-233`).
+fn full_for(inbox: &Path, address: Ipv4Addr) -> Option<Vec<u8>> {
+    let files = waiting_in(inbox).filter(|files| files.len() < INBOX_MAX);
+    let Some(files) = files else {
+        return Some(answer(
+            503,
+            "refused=the inbox is full, try again in some days\n",
+        ));
+    };
+
+    let of_address = files
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter(|text| address_of(text) == Some(address))
+        .count();
+    (of_address >= INBOX_PER_ADDRESS).then(|| {
+        answer(
+            429,
+            "refused=too many requests of this address wait for the owner of the network\n",
+        )
     })
 }
 
@@ -212,6 +237,7 @@ fn join(intake: &Intake, caller: Ipv4Addr, body: &[u8]) -> Vec<u8> {
         address: caller,
         origin: intake.table().lookup(caller),
         own_operator: intake.settings.own_operator.as_deref(),
+        now: unix_now(),
     };
     let accepted = match check_join(text, against) {
         Ok(accepted) => accepted,
@@ -227,8 +253,10 @@ fn join(intake: &Intake, caller: Ipv4Addr, body: &[u8]) -> Vec<u8> {
 ",
         );
     }
-    if !path.exists() && inbox_count(&intake.settings.inbox) >= INBOX_MAX {
-        return answer(503, "refused=the inbox is full, try again in some days\n");
+    if !path.exists() {
+        if let Some(refusal) = full_for(&intake.settings.inbox, caller) {
+            return refusal;
+        }
     }
 
     let part = path.with_extension("part");
@@ -381,6 +409,10 @@ mod tests {
     use crate::intake::tests::{descriptor, request, ADDRESS};
     use umbra_core::directory::descriptor::{pin_host, roles};
 
+    fn inbox_count(inbox: &Path) -> usize {
+        waiting_in(inbox).unwrap().len()
+    }
+
     /// A running intake with an empty inbox, and its address.
     async fn intake(name: &str, behind_proxy: bool) -> (SocketAddr, PathBuf) {
         let root = std::env::temp_dir().join(format!("umbra-intake-{name}-{}", std::process::id()));
@@ -496,6 +528,33 @@ mod tests {
 
         let long = "x".repeat(REQUEST_MAX + 1);
         assert_eq!(ask(to, "POST", "join", "198.51.100.7", &long).await.0, 413);
+    }
+
+    #[tokio::test]
+    async fn one_address_does_not_fill_the_inbox_with_new_keys() {
+        let (to, inbox) = intake("share", true).await;
+        let text_of = |seed| {
+            let (relay_id, raw) = descriptor(seed, roles::CHAIN, pin_host(&[9; 32]));
+            request(&relay_id, &raw, &[])
+        };
+        let address = ADDRESS.to_string();
+
+        // A request of another address takes no place of this one.
+        let other = text_of(9).replace(&address, "203.0.113.9");
+        std::fs::write(inbox.join("other.request"), other).unwrap();
+
+        for seed in 1..=4 {
+            let (status, _) = ask(to, "POST", "join", &address, &text_of(seed)).await;
+            assert_eq!(status, 200);
+        }
+        let (status, body) = ask(to, "POST", "join", &address, &text_of(5)).await;
+        assert_eq!(status, 429);
+        assert!(body.contains("wait for the owner"), "{body}");
+
+        // A relay that waits already sends its newer request.
+        let (status, _) = ask(to, "POST", "join", &address, &text_of(1)).await;
+        assert_eq!(status, 200);
+        assert_eq!(inbox_count(&inbox), 5);
     }
 
     #[tokio::test]

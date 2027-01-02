@@ -10,10 +10,10 @@
 use std::collections::VecDeque;
 
 use umbra_core::{
-    group::state::Group,
+    group::{state::Group, SNAPSHOT_POSTER_RATE},
     store::{engine::Backend, record::TableId, wrap::SecureElement},
 };
-use umbra_crypto::rand_core::CryptoRng;
+use umbra_crypto::rand_core::{CryptoRng, TryCryptoRng};
 use umbra_wire::{
     app::{
         keys::{KeyRequest, KeyScope},
@@ -23,6 +23,15 @@ use umbra_wire::{
 };
 
 use super::{groups::Before, Client};
+
+/// The party that asks an admin for a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SnapshotAsker {
+    /// The member that posted the request on the group queue.
+    Member(u16),
+    /// The contact whose pairwise channel carried the request.
+    Contact(ConversationId),
+}
 
 /// A snapshot that an admin owes a member behind the roster (`GRP-330`).
 pub struct SnapshotJob {
@@ -226,11 +235,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
     /// A `KeyRequest` of scope `0x03` for a group of this device. An admin
     /// whose roster is ahead of the one that the request names writes a
-    /// snapshot for it (`GRP-330`), inside the rate of the group.
+    /// snapshot for it (`GRP-330`), inside the rate of the asker and the
+    /// rate of the group.
     pub(super) fn on_snapshot_request(
         &mut self,
         conversation: ConversationId,
         group: &Group,
+        asker: SnapshotAsker,
         request: &KeyRequest,
         now: u64,
     ) {
@@ -245,7 +256,18 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         let job = (conversation, request.epoch);
-        if self.groups.snapshot_jobs.contains(&job) {
+        if self.groups.snapshot_jobs.contains(&job) || self.groups.snapshot_repairs.contains(&job) {
+            return;
+        }
+
+        // GRP-451: one member that asks again and again spends no answer of
+        // another member. Its refused request costs the group nothing.
+        let of_asker = self
+            .groups
+            .snapshot_askers
+            .entry((conversation, asker))
+            .or_default();
+        if !of_asker.allow_up_to(SNAPSHOT_POSTER_RATE, now) {
             return;
         }
 
@@ -263,12 +285,25 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     /// member behind the roster.
     pub fn take_snapshot_job(&mut self) -> Option<SnapshotJob> {
         while let Some((conversation, behind)) = self.groups.snapshot_jobs.pop_front() {
-            let Ok(group) = self.group_of(conversation) else {
+            let Ok(mut group) = self.group_of(conversation) else {
                 continue;
             };
             let Ok(path) = self.authority_path(conversation, &group) else {
                 continue;
             };
+
+            // GRP-443: a member refuses a snapshot whose path does not back
+            // each role. The sweep repairs the path first.
+            let is_broken = self
+                .creator_roster_pk(conversation, &mut group)
+                .is_ok_and(|creator_pk| !group.roster().unbacked(&path, &creator_pk).is_empty());
+            if is_broken {
+                self.groups
+                    .snapshot_repairs
+                    .push_back((conversation, behind));
+                continue;
+            }
+
             if let Ok(snapshot) = group.snapshot(&path) {
                 return Some(SnapshotJob {
                     conversation,
@@ -280,6 +315,35 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         None
+    }
+
+    /// Repairs the authority path of a group for which a snapshot waits, and
+    /// gives its jobs back when the path backs each role (`GRP-443`). A path
+    /// that this admin cannot repair ends them, and another admin answers.
+    pub(super) fn repair_snapshot_path<R: CryptoRng + TryCryptoRng + ?Sized>(
+        &mut self,
+        conversation: ConversationId,
+        now_ms: u64,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        let (jobs, others) = core::mem::take(&mut self.groups.snapshot_repairs)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|(held, _)| *held == conversation);
+        self.groups.snapshot_repairs = others;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+
+        self.repair_paths(conversation, now_ms, rng)?;
+
+        let mut group = self.group_of(conversation)?;
+        let creator_pk = self.creator_roster_pk(conversation, &mut group)?;
+        let path = self.authority_path(conversation, &group)?;
+        if group.roster().unbacked(&path, &creator_pk).is_empty() {
+            self.groups.snapshot_jobs.extend(jobs);
+        }
+
+        Ok(())
     }
 
     /// The chunk path holds the snapshot, and the notice goes on the group

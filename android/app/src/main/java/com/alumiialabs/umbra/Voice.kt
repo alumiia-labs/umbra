@@ -193,10 +193,15 @@ object VoicePlayer {
 
     private var player: MediaPlayer? = null
 
+    /** Whether the player takes a start, a pause, and a seek. */
+    private var isPrepared = false
+
     /** Plays a voice message, or pauses it, or plays it on from its place. */
     fun toggle(line: Line) {
         val held = player
         if (key == line.key && held != null) {
+            if (!isPrepared) return
+
             if (held.isPlaying) held.pause() else held.start()
             isPlaying = held.isPlaying
             return
@@ -228,6 +233,7 @@ object VoicePlayer {
 
                 made.setOnPreparedListener {
                     if (player !== it) return@setOnPreparedListener
+                    isPrepared = true
                     lengthMs = it.duration.coerceAtLeast(1)
                     if (positionMs > 0) it.seekTo(positionMs)
                     it.start()
@@ -258,11 +264,9 @@ object VoicePlayer {
         }
 
         positionMs = target
-        try {
-            player?.seekTo(target)
-        } catch (unprepared: IllegalStateException) {
-            // The prepared player takes the place from `positionMs`.
-        }
+        // A seek before the prepare ends stops the player with a fault. The
+        // prepared player takes the place from `positionMs`.
+        if (isPrepared) player?.seekTo(target)
     }
 
     /** Reads the place of the message that plays, for the view. */
@@ -279,6 +283,7 @@ object VoicePlayer {
     fun stop() {
         player?.release()
         player = null
+        isPrepared = false
         key = null
         isPlaying = false
         positionMs = 0

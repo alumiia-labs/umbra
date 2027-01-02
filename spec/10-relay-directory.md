@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 10: Relay Directory, Measurement, and Selection
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -184,14 +184,21 @@ a dropped echo moves no chaining value.
 
 **The class test.** A measurer sends `MEAS_ECHO` cells to one relay for one
 slot at 2.25 times the rate of the class. It counts each echo that arrives
-inside the slot and that passes the check of its layer, at 512 bytes for
-each cell. The relay **passes** the test of the class when that count over
-the slot gives the rate of the class or more, and it **fails** the test in
-each other case. **[REL-207]** A measurer MUST give a result for a relay
-only when that relay opened the measurement session. A measurer learns that
-from the echo of one cell before the slot. A relay that opened no session
+inside the slot, that passes the check of its layer, and that `REL-236` lets
+it count, at 512 bytes for each cell. The relay **passes** the test of the
+class when that count over the slot gives the rate of the class or more, and it
+**fails** the test in each other case. **[REL-207]** A measurer MUST give a
+result for a relay only when that relay opened the measurement session. A
+measurer learns that from the echo of one cell before the slot. A relay that opened no session
 gets no result, because `REL-069` gives a refused measurer no sign, and a
 measurer with a void certificate would then fail each relay.
+
+**[REL-236]** A measurer MUST put content into each `MEAS_ECHO` cell that the
+relay cannot predict, in 16 bytes at the least. It MUST count an echo only when
+the echo carries the content of a cell that it sent, and it MUST count one echo
+for each such cell at most. The relay holds the keys of its hop, thus the check
+of the layer passes for a cell that the relay made itself. A relay with a slow
+inbound link could then pass a class with echoes of no cell.
 
 **The wire value is `0x07`**, and Part 6 §6.3 holds the closed cell-command
 table that carries it. `MEAS_ECHO` is a cell command and it is not a queue
@@ -542,6 +549,14 @@ one only by chance.
   leaves of the next `cell_count` cells that it sent on that link. It MUST drop
   a receipt that fails either check, and it MUST keep the leaves of a receipt
   that it keeps, for the proof of a query.
+
+  A relay bounds the leaves that wait for a receipt, and above the bound it
+  drops the oldest ones. It MUST count the cells whose leaves it dropped. The
+  next receipts of the link cover those cells first, and the relay cannot
+  compute their `batch_root`. It MUST take the `cell_count` of each such
+  receipt off that count, and it keeps no such receipt. Thus a burst costs the
+  receipts of its own cells, and the receipt of each later cell is at its
+  place again.
 
 **The link-fault report is from a client to a directory authority.** It carries
 no signature, because a client holds no key that a third party verifies and a
@@ -1782,8 +1797,10 @@ dossier of each one under `REL-012`, and each client shows the provisional
 state. The ceilings bind a directory at `AUTHORITY_FLOOR`.
 
 A family declaration uses the **family certificate of §10.6.3**, which has the
-shape of Tor proposal 321. That certificate is mandatory in v1. UMBRA does not
-use an O(n²) list in the `MyFamily` style.
+shape of Tor proposal 321. That certificate is mandatory for a relay that
+declares a family, in a directory at `AUTHORITY_FLOOR`. A relay can declare no
+family (`REL-086`). §10.6.3 gives the state of v1, which checks no certificate.
+UMBRA does not use an O(n²) list in the `MyFamily` style.
 
 The layer assignment comes from the signed consensus root at the admission of
 the relay (§10.5.4), and the directory sets the ingress flag (§10.5.3). Thus an
@@ -1796,7 +1813,8 @@ directory needs a signed operator dossier. That dossier holds these fields:
 - the legal entity, or the individual operator
 - the beneficial-control declaration, from which the authority sets
   `operator_id` of §10.5.3
-- the family certificate
+- the family certificate, for a relay that declares a family. Under the
+  provisional directory the dossier holds the `family_id` in its place
 - the hosting ASN
 - the jurisdiction of operation
 
@@ -1933,6 +1951,33 @@ members || valid_after
 > The relay signs `family_id` in its own descriptor, thus no authority moves a
 > relay into a family.
 
+**v1 checks no family certificate.** The certificate rules `REL-085` to
+`REL-090` bind a directory at `AUTHORITY_FLOOR`. Under the provisional directory
+of `REL-126` no relay makes a certificate and no authority reads one. An
+operator draws 32 random bytes one time, and each of its relays sets `family_id`
+to that value. The value of 32 zero bytes stays the value of no family.
+The declaration is thus not mutual: a relay can copy the public `family_id` of
+another operator.
+
+- **[REL-235]** Under a provisional directory, a nonzero `family_id` belongs to
+  one `operator_id`. The authority MUST leave out of the root each relay that is
+  not of its own operator and whose nonzero `family_id` belongs to a different
+  `operator_id`. The value belongs to the operator of the first of these relays:
+  1. a relay of the own operator of the directory
+  2. a relay whose entry in the last root carries the value
+  3. the relay with the earliest first pending root (`REL-156`)
+  4. the relay that the settings of the authority name first
+
+  An expelled relay holds no value. Item 2 comes before item 3, because an
+  admitted operator can copy the value of a later one into a new descriptor. The
+  last root still lists the value under the operator that had it.
+
+> *Cause.* A client reads two relays with one `family_id` as one family, thus a
+> copied value shrinks the conformant chain set of the operator that it names.
+> The Sybil detection of §10.7.2 also gives no alert inside one family.
+> `REL-235` needs no certificate, because the authority sets `operator_id` from
+> the dossier (`REL-128`).
+
 **The jurisdiction bloc.** A bloc is a set of ISO 3166-1 alpha-2 codes whose
 states share a legal-assistance arrangement or an intelligence-sharing
 arrangement. Part 3 §3.4.6 invariant 2 rejects a chain whose relays sit in one
@@ -2035,9 +2080,14 @@ dossier check of `REL-012`.
   does not hold.
 - **[REL-232]** An intake MUST refuse a join request whose descriptor fails
   `REL-050` or `REL-051`, and one whose descriptor states another ASN than its
-  table gives for the address, when the table holds the address.
+  table gives for the address, when the table holds the address. It MUST also
+  refuse one whose `valid_after` is more than one epoch above the current epoch.
+  Each client ignores the entry of such a relay (`REL-148`), and the operator
+  would not learn that its clock is wrong.
 - **[REL-233]** An intake MUST bound the requests that it takes from one
-  address in a period, and the count of the requests that wait.
+  address in a period, the requests of one address that wait, and the count of
+  all requests that wait. Without the second bound, one address fills the queue
+  with requests under new keys, and each other operator then finds no place.
 - **[REL-234]** An intake MUST connect, in the port test, to the address that
   the request came from alone, and it MUST send no byte on that connection.
 
@@ -2094,6 +2144,14 @@ declared. The Levenshtein technique reads `host`, the one descriptor field of
 free text. A relay in pin form has no name, and the technique compares no
 such relay.
 
+**The uptime technique does not see a reboot in v1.** A relay is up in its
+matrix when a root lists the relay and places it. A reboot changes no root. The
+state of a relay changes at its admission, at its removal, at a class test that
+fails or passes at C0, and at the end of `MEASURE_STALE`. With one class test in
+each `MEASURE_INTERVAL`, a relay seldom gets to `SYBIL_UPTIME_CHANGES` inside
+`SYBIL_WINDOW`. The technique finds synchronized reboots only when the directory
+records the reach of each relay in each epoch. Part 15 §15.3 holds the row.
+
 Add active probing with loop cover. Six of the Sybil groups in the USENIX 2016
 study were invisible to a passive descriptor analysis.
 
@@ -2105,8 +2163,9 @@ calibration of PeerFlow applies, which is `b = σ/ε` with σ = 1 MiB and ε = 0
 
 **[REL-019]** A directory authority MUST NOT publish a raw per-relay counter.
 **[REL-020]** A directory authority MUST publish the noised value only. The
-bandwidth classes of §10.2, the measurement of §10.3, and the Sybil detection
-of §10.7.2 each read the noised value.
+bandwidth classes of §10.2 and the measurement of §10.3 each read the noised
+value. The Sybil detection of §10.7.2 reads the relay set of each root, and no
+statistic.
 
 The carried-chain count of §10.4.2 is such a statistic, and it is a count and
 not a byte volume. Its scale is σ = 1 chain at the same ε, thus `b` is 10

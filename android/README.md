@@ -206,8 +206,12 @@ UMBRA_DEVNET_HOST=192.168.1.254 UMBRA_DEVNET_BIND=0.0.0.0 \
   last action of the user by default, thus delivery in the background lasts
   that long (Part 8 §8.4.1).
 - Doze can suspend the network of a foreground service on a device that does
-  not move. The app asks for no exemption from the battery optimization.
-- A handshake between its flight 1 and its flight 3 has no stored form. A run
-  that ends inside those seconds loses that one handshake.
+  not move. In Direct mode the setup asks the user for the exemption from the
+  battery optimization, which needs the permission
+  `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+- After a restart of the device, the watch of Direct mode starts at the first
+  unlock of the device and not before (Part 8 `NTF-156`). The app holds the
+  permission `RECEIVE_BOOT_COMPLETED` for that start. A force stop of the app
+  ends the watch until the user opens the app.
 - The wrapping key of the keystore asks for no biometric and no device
   credential at each use.

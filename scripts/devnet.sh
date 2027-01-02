@@ -64,9 +64,27 @@ mkdir -p target/devnet/conf
 
 # A run that ended with no trap, as a killed shell does, leaves its signing
 # loop, which then signs over the manifest of this run with its own
-# settings. The loop of the last run stops here.
+# settings. The loop of the last run stops here. The system can give its
+# number to another process, thus only a shell of this script stops. Windows
+# and a slim image have no `ps` with -o, and macOS has no /proc.
+is_old_loop() {
+    local pid=$1 command
+    [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] || return 1
+
+    if [ -r "/proc/$pid/cmdline" ]; then
+        command=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+    else
+        command=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+    fi
+    [[ "$command" == *devnet.sh* ]]
+}
+
 if [ -f target/devnet/signer.pid ]; then
-    kill "$(cat target/devnet/signer.pid)" 2>/dev/null || true
+    old_loop=$(cat target/devnet/signer.pid)
+    if is_old_loop "$old_loop"; then
+        kill "$old_loop" 2>/dev/null || true
+    fi
+    rm -f target/devnet/signer.pid
 fi
 
 # The configuration of each relay, with the address of the host.
@@ -171,7 +189,7 @@ scale=1000
 EOF
 
 pids=()
-trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT INT TERM
+trap 'kill "${pids[@]}" 2>/dev/null || true; rm -f target/devnet/signer.pid' EXIT INT TERM
 
 # The queue relays start first, thus each dial of a lower layer finds a port
 # that accepts.

@@ -105,14 +105,13 @@
       of this network. Set the operator of each outside relay from its
       dossier, with a name of its own.
 
-# The relay lines change when a relay comes or goes, or a class changes;
-# phase 2 restarts each relay then (roles/relay).
+# The relay lines change when a relay comes or goes, or a class changes. A
+# relay that runs takes the new relay set from the next manifest itself.
 - name: The settings of the signer are there
   ansible.builtin.template:
     src: sign.conf.j2
     dest: /etc/umbra-signer/sign.conf
     mode: "0644"
-  register: umbra_relay_set
 
 - name: The service and the timer of the signer are there
   ansible.builtin.template:
@@ -196,3 +195,7 @@
   loop:
     - keyset.bin
     - manifest
+
+# The next roles of this play can fail, and the manifest needs nginx.
+- name: nginx takes its site now
+  ansible.builtin.meta: flush_handlers

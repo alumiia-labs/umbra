@@ -70,20 +70,20 @@ column when a crate implements the requirement and a test covers it.
 | --- | --- | --- | --- | --- | --- | --- |
 | `SCP` | 12 | 5 | 0 | 0 | 4 | **21** |
 | `THR` | 11 | 4 | 0 | 0 | 0 | **15** |
-| `NET` | 264 | 95 | 1 | 0 | 11 | **371** |
-| `IDN` | 138 | 46 | 1 | 0 | 5 | **190** |
+| `NET` | 266 | 96 | 1 | 0 | 11 | **374** |
+| `IDN` | 142 | 46 | 1 | 0 | 5 | **194** |
 | `CRY` | 121 | 27 | 0 | 0 | 2 | **150** |
 | `WIR` | 418 | 88 | 0 | 0 | 8 | **514** |
-| `DEV` | 228 | 95 | 0 | 0 | 15 | **338** |
-| `NTF` | 92 | 30 | 0 | 0 | 3 | **125** |
-| `DIS` | 138 | 38 | 1 | 0 | 3 | **180** |
-| `REL` | 183 | 35 | 1 | 0 | 4 | **223** |
-| `GRP` | 245 | 69 | 0 | 0 | 5 | **319** |
-| `ATT` | 153 | 47 | 2 | 0 | 3 | **205** |
+| `DEV` | 232 | 95 | 0 | 0 | 15 | **342** |
+| `NTF` | 93 | 30 | 0 | 0 | 3 | **126** |
+| `DIS` | 139 | 38 | 1 | 0 | 3 | **181** |
+| `REL` | 185 | 35 | 1 | 0 | 4 | **225** |
+| `GRP` | 251 | 70 | 0 | 0 | 5 | **326** |
+| `ATT` | 153 | 48 | 2 | 0 | 3 | **206** |
 | `ABU` | 71 | 29 | 1 | 0 | 0 | **101** |
 | `IMP` | 123 | 41 | 1 | 0 | 2 | **167** |
 | `SEC` | 4 | 3 | 0 | 0 | 1 | **8** |
-| **All** | 2201 | 652 | 8 | 0 | 66 | **2927** |
+| **All** | 2221 | 655 | 8 | 0 | 66 | **2950** |
 
 ## SCP — Scope and Conventions
 
@@ -512,6 +512,9 @@ Source: `spec/03-network-architecture.md`
 | `NET-379` | §3.4.4 | MUST | A client | A client MUST tear down a circuit that gave 8 cells with an answer that the client cannot use, and it MUST build that circuit again under NET-347. |  |  |
 | `NET-380` | §3.8 | MUST | A party that dials a relay in pin form | A party that dials a relay in pin form MUST accept the end-entity certificate of the TLS handshake only when the SHA3-256 of its DER encoding equals the pin of the descriptor. |  |  |
 | `NET-381` | §3.8 | MUST NOT | A party that dials a relay in pin form | A party that dials a relay in pin form MUST NOT send a server name in the ClientHello. |  |  |
+| `NET-382` | §3.2.4 | MUST | A relay | A relay MUST reject a `SEND` above this bound with `BUSY`, and it MUST drop a deposit of Part 6 rule `WIR-526` above it with no sign. |  |  |
+| `NET-383` | §3.2.7 | MUST NOT | (unstated) | A relay MUST reject a `GPOST` above this bound with `BUSY`, and it MUST NOT erase a record of another group queue for it. |  |  |
+| `NET-384` | §3.2.6 | MUST | A client | A client MUST keep the newest bundle that `NET-355` permits with no question and that comes while a handshake of `NET-327` runs for that contact. |  |  |
 
 ## IDN — Identity
 
@@ -697,7 +700,7 @@ Source: `spec/04-identity.md`
 | `IDN-183` | §4.7.2 | MUST | A restore | A restore MUST mark the channel of each restored contact stale under Part 3 rule `NET-325`, and the renewal of Part 3 §3.2.6 gives each one a new session. |  |  |
 | `IDN-184` | §4.7.2 | MUST | A client | A client MUST write a delta object at its time when no row changed since the object before it. |  |  |
 | `IDN-185` | §4.7.2 | MUST | (unstated) | For `BACKUP_EARLY_WINDOW` after its first backup write, a client MUST use `BACKUP_EARLY_INTERVAL` in the place of `BACKUP_INTERVAL`. |  |  |
-| `IDN-186` | §4.7.2 | MUST | A file stays on the device, and a backup object | A file stays on the device, and a backup object MUST carry the state of each file as one that waits for a tap (Part 14 `IMP-167`), or as one that failed when no descriptor names it. |  |  |
+| `IDN-186` | §4.7.2 | MUST | A file stays on the device, and a backup object | A file stays on the device, and a backup object MUST carry the state of the file of each message that it carries as one that waits for a tap (Part 14 `IMP-167`), or as one that failed when no descriptor names it. |  |  |
 | `IDN-187` | §4.7.3 | MUST | A client | A client MUST send each share on the pairwise channel of its holder, one share to each holder. |  |  |
 | `IDN-188` | §4.7.3 | MUST NOT | A client | A client MUST NOT send a share on a group channel or to more than one holder. |  |  |
 | `IDN-189` | §4.7.3 | MUST | A holder | A holder MUST keep the last share of each contact, and it MUST give a share back only as `RecoveryDigits` of type `0x0003` on its screen. |  |  |
@@ -709,6 +712,10 @@ Source: `spec/04-identity.md`
 | `IDN-195` | §4.6 | MUST | A client | A client MUST run that scan over the contact table and over each table that holds a handshake before the first record of a run leaves under a ratchet from the store. |  |  |
 | `IDN-200` | §4.6 | MUST | (unstated) | The commit that writes the root seed writes a table MAC too, thus each store with a row holds a table MAC. |  |  |
 | `IDN-201` | §4.5.1 | MUST | An acceptance | An acceptance MUST name the `new_x25519_pk` that the notice showed to the user. |  |  |
+| `IDN-202` | §4.7.2 | MUST | A row that belongs to one message | A row that belongs to one message MUST go into an object only with that message. |  |  |
+| `IDN-203` | §4.7.2 | MUST | An object that a backup root names | An object that a backup root names MUST hold at most `BACKUP_OBJECT_MAX` bytes before its padding. |  |  |
+| `IDN-204` | §4.7.2 | MUST | A client | A client MUST write a full object in the place of a delta that is above `BACKUP_OBJECT_MAX`, at the time of that delta. |  |  |
+| `IDN-205` | §4.7.2 | MUST | The commit that records an object write | The commit that records an object write MUST also record that the root is due, with the credentials of each chunk that the new root names no more. |  |  |
 
 ## CRY — Cryptographic Core
 
@@ -863,7 +870,7 @@ Source: `spec/05-cryptographic-core.md`
 | `CRY-150` | §5.4.1 | MUST | A client | A client MUST write the six fields in the order above, with `bundle_len` before `relay_bundle`, and a reader MUST reject a bundle with bytes after `relay_bundle`. |  |  |
 | `CRY-151` | §5.4.1 | MUST | An HPKE of AUX-6 | An HPKE of AUX-6 MUST build its `suite_id` as `"HPKE" || kem_id || kdf_id || aead_id` from the identifiers of §5.4, which are `0x0001` each, and it MUST use `UMBRA-KEM` as the KEM with `Nsecret` of 32, `Nenc` of 1 120, and `Npk` of 1 216, HKDF-SHA3-256 as the KDF, and ChaCha20-Poly1305 as the AEAD, with the labeled extract and expand of RFC 9180 §4 unchanged. |  |  |
 | `CRY-152` | §5.4.8 | MUST | (unstated) | The relay handshake of §5.4.9 has one exception of the same kind: the last hop of a circuit MUST keep its `er_sk` as `RelaySession_sk` under Part 3 rule `NET-285`, and it MUST erase it when the circuit ends. |  |  |
-| `CRY-153` | §5.5.4 | MUST | A session | A session MUST drop each skipped key older than `SKIP_TTL` at each skip, and a skip that would pass `MAX_STORED` or `MAX_BYTES` MUST drop the oldest keys first. |  |  |
+| `CRY-153` | §5.5.4 | MUST | A session | A session MUST drop each skipped key older than `SKIP_TTL` at each skip and at each check of the rotations (Part 3 §3.2.4). |  |  |
 | `CRY-154` | §5.5.2 | MUST | A receiver | A receiver MUST take the width of a peer epoch from the first chunk of that epoch that it absorbs. |  |  |
 | `CRY-155` | §5.5.4 | MUST | A session | A session MUST hold the skipped keys of at most `MAX_CHAINS` chains. |  |  |
 
@@ -1374,7 +1381,7 @@ Source: `spec/06-wire-format.md`
 | `WIR-547` | §6.2.3 | MUST | (unstated) | A client sends its frames at once after a `SessionResume`, and it waits for no answer. |  |  |
 | `WIR-548` | §6.2.3 | MUST NOT | A session between two relays | A session between two relays MUST NOT park, and it MUST NOT resume: a lost link between two relays ends each circuit on it. |  |  |
 | `WIR-549` | §6.2.3 | MUST | A client | A client MUST hold the state of a session that it can resume in the memory of its process alone. |  |  |
-| `WIR-550` | §6.2.3 | MUST | A client | A client MUST set `sent` to its next `seq`, and `received` to the count of the frames of the relay that it accepted. |  |  |
+| `WIR-550` | §6.2.3 | MUST | A client | A client MUST set `sent` to its next `seq`. |  |  |
 | `WIR-551` | §6.6.12 | MUST | A parser | A parser MUST reject a `RenewalGuard` whose `version` is not `0x01`, a body of kind `0x38` whose `body_len` is not 37, and a `guard_seq` of 0. |  |  |
 | `WIR-552` | §6.4.2 | MUST | A sender that holds a renewal guard for the contact | A sender that holds a renewal guard for the contact MUST write its `guard_seq` and its `R`. |  |  |
 | `WIR-553` | §6.6.12 | MUST NOT | A client | A client MUST NOT send a record of kind `0x38` on a group channel, and a parser MUST reject one there. |  |  |
@@ -1732,6 +1739,10 @@ Source: `spec/07-device-sets.md`
 | `DEV-360` | §7.5.6 | MUST | A client | A client MUST discard a new pending entry of a group from a member index that made `REF_ORPHAN_MEMBER_MAX` entries in the current period of `REF_ORPHAN_TTL`. |  |  |
 | `DEV-361` | §7.4 | MUST | The existing device | The existing device MUST take one hello and no more. |  |  |
 | `DEV-362` | §7.4 | MUST | (unstated) | When one read of the hello slot gives two different chunks that open as a hello, the existing device MUST end the link with no code and no reply. |  |  |
+| `DEV-363` | §7.5.3 | MUST | A receiver | A receiver MUST keep the item of `DEV-298` in its store until it took the state that the item names, or until each replica lost that object, for 30 days at the most. |  |  |
+| `DEV-364` | §7.4 | MUST | The snapshot | The snapshot MUST also carry the `lamport` of the existing device at the time of the snapshot, and the new device MUST start its own `lamport` at that value. |  |  |
+| `DEV-365` | §7.7 | MUST | The device that owns the channels | The device that owns the channels MUST write that re-key as a debt of each group to its store, in the commit of the epoch. |  |  |
+| `DEV-366` | §7.5.3 | MUST | A receiver | A receiver MUST hold an item of the table above that belongs to a conversation that it does not hold yet. |  |  |
 
 ## NTF — Notifications
 
@@ -1864,6 +1875,7 @@ Source: `spec/08-notifications.md`
 | `NTF-153` | §8.3 | MUST | A client in Periodic mode | A client in Periodic mode MUST bind each inbound queue for the watch as `NTF-142` binds it in Direct mode, and it MUST hold the wake table of `NTF-135` and the watch table of `NTF-145`. |  |  |
 | `NTF-154` | §8.2.8 | MUST | The NDR | The NDR MUST drop a timer after `TICK_INVALID_MAX` ticks in a row that FCM refuses with the status 400, the error code `INVALID_ARGUMENT`, and an error body that names the registration token. |  |  |
 | `NTF-155` | §8.4.1 | MUST | An Android client | An Android client MUST post the alert of a priority conversation of Part 7 `DEV-358` on a second notification channel. |  |  |
+| `NTF-156` | §8.4.3 | MUST | (unstated) | A restart of the device and an update of the application end the process of the client, and with it the service and the watch. |  |  |
 
 ## DIS — Discovery, Handles, and Key Transparency
 
@@ -2051,6 +2063,7 @@ Source: `spec/09-discovery.md`
 | `DIS-204` | §9.5.2 | SHOULD | A client | A client SHOULD hold the search key of each label that it publishes, for as long as it holds the VOPRF key of the directory. |  |  |
 | `DIS-205` | §9.5.2 | MUST | A client | A client MUST keep a registration or a tombstone of its own in its store, with a mark, before the request leaves. |  |  |
 | `DIS-206` | §9.9.1 | MUST NOT | A directory | A directory MUST NOT change the stored state of a label when it issues a renewal challenge. |  |  |
+| `DIS-207` | §9.5.2 | MUST | A client | A client MUST keep, beside the set that it took under `DIS-199`, the SHA3-256 of the canonical key set that its build ships. |  |  |
 
 ## REL — Relay Directory
 
@@ -2279,8 +2292,10 @@ Source: `spec/10-relay-directory.md`
 | `REL-230` | §10.6.4 | MUST NOT | An intake | An intake MUST NOT hold a key of a directory authority, and it MUST NOT add a relay to a root. |  |  |
 | `REL-231` | §10.6.4 | MUST | An intake | An intake MUST refuse a join request whose descriptor states another `addr_v4` than the address that the request came from. |  |  |
 | `REL-232` | §10.6.4 | MUST | An intake | An intake MUST refuse a join request whose descriptor fails `REL-050` or `REL-051`, and one whose descriptor states another ASN than its table gives for the address, when the table holds the address. |  |  |
-| `REL-233` | §10.6.4 | MUST | An intake | An intake MUST bound the requests that it takes from one address in a period, and the count of the requests that wait. |  |  |
+| `REL-233` | §10.6.4 | MUST | An intake | An intake MUST bound the requests that it takes from one address in a period, the requests of one address that wait, and the count of all requests that wait. |  |  |
 | `REL-234` | §10.6.4 | MUST | An intake | An intake MUST connect, in the port test, to the address that the request came from alone, and it MUST send no byte on that connection. |  |  |
+| `REL-235` | §10.6.3 | MUST | (unstated) | Under a provisional directory, a nonzero `family_id` belongs to one `operator_id`. |  |  |
+| `REL-236` | §10.3 | MUST | A measurer | A measurer MUST put content into each `MEAS_ECHO` cell that the relay cannot predict, in 16 bytes at the least. |  |  |
 
 ## GRP — Private Groups
 
@@ -2607,6 +2622,13 @@ Source: `spec/11-private-groups.md`
 | `GRP-442` | §11.9 | MUST NOT | A client | A client MUST NOT build a content record that `GRP-425` makes each receiver reject. |  |  |
 | `GRP-443` | §11.9.3 | MUST | Before an admin posts an add under `GRP-310`, it | Before an admin posts an add under `GRP-310`, it MUST post the epoch of `GRP-441` for each role holder that its path does not back, when `GRP-441` permits that epoch and the roster takes it. |  |  |
 | `GRP-444` | §11.2.1 | MUST | A device that holds a group row for a `group_id` | A device that holds a group row for a `group_id` MUST discard an offer for that `group_id` whose `creator_roster_pk` is not the roster key of the creator of the group that it holds. |  |  |
+| `GRP-445` | §11.7 | MUST | A receiver | A receiver MUST keep the triple of each message that it stored for `GROUP_TAKEN_TTL`, also after the message left its store. |  |  |
+| `GRP-446` | §11.12 | MUST | That device | That device MUST keep the fact that it owes the re-key of a group that it shows as closed or as lapsed, and it MUST post the record when the group opens (`GRP-210`, `GRP-405`). |  |  |
+| `GRP-447` | §11.3.3 | MUST | A sender | A sender MUST end the input of each tag with the 32-byte `K_rec(e, t)` of §11.3.2 that seals the record. |  |  |
+| `GRP-448` | §11.9.3 | MUST | (unstated) | The authority path can hold an entry that makes a member `owner`, or that moves the role of a member by a re-key. |  |  |
+| `GRP-449` | §11.4.3 | MUST | (unstated) | The held records of a member can name more than one epoch above its own. |  |  |
+| `GRP-450` | §11.4.1 | MUST NOT | A member that holds a record of a later epoch than its own | A member that holds a record of a later epoch than its own MUST NOT send a `GKEY` for `GKEY_HOLD` from the arrival of the oldest such record. |  |  |
+| `GRP-451` | §11.9.8 | MUST | An admin | An admin MUST answer at most `SNAPSHOT_POSTER_RATE` such requests of one member on the group queue, and at most that number of one contact on a pairwise channel. |  |  |
 
 ## ATT — Attachments and Large Objects
 
@@ -2819,6 +2841,7 @@ Source: `spec/12-attachments.md`
 | `ATT-208` | §12.3.4 | MUST | A client | A client MUST leave the preview out of the record of a file when the body of that record, with the preview, is above `MESSAGE_BODY_MAX`. |  |  |
 | `ATT-209` | §12.3.4 | MUST | (unstated) | A device that publishes a record of a file to the other devices of its set (Part 7 §7.5.3) MUST leave the preview out of the `inner` when the body of that record is above `MESSAGE_BODY_MAX`. |  |  |
 | `ATT-210` | §12.7.2 | MUST NOT | (unstated) | A client MUST start a download with a window of 32 `CGET`, and it MUST move that window at each chunk answer, and at each `CGET` with no answer inside the bound of `ATT-190`, as `ATT-198` moves the window of an upload. |  |  |
+| `ATT-211` | §12.3.2 | MUST NOT | (unstated) | A client MUST treat a `relay_id` that the current consensus does not hold in the same way, and it MUST NOT count that replica as a `CGET` with no answer. |  |  |
 
 ## ABU — Anti-Abuse Without Identifiers
 

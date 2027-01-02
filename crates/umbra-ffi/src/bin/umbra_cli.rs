@@ -433,6 +433,7 @@ impl Cli {
             }
             FfiEvent::ContactRequest => println!("* a contact request arrived"),
             FfiEvent::Refused => println!("* the client refused the command"),
+            FfiEvent::RequestRefused => println!("* no relay took the contact request"),
             _ => {}
         }
     }

@@ -72,6 +72,30 @@ object RecoveryPrompt {
             .apply()
         isHiddenNow = true
     }
+
+    /** The code changed, thus the user did not see it, and the prompt can come again (`IDN-053`). */
+    fun renewed(context: Context) {
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+            .edit()
+            .remove(SEEN)
+            .apply()
+        isHiddenNow = false
+    }
+}
+
+/** Keeps the screen block on while a view shows a secret, with the setting off too (`IMP-203`). */
+@Composable
+fun KeepSecure() {
+    val context = LocalContext.current
+    DisposableEffect(Unit) {
+        val activity = context as? MainActivity
+        Core.secretViews += 1
+        activity?.secureWindow()
+        onDispose {
+            Core.secretViews -= 1
+            activity?.secureWindow()
+        }
+    }
 }
 
 /**
@@ -88,17 +112,8 @@ fun RecoveryCodeScreen(onBack: () -> Unit, push: (Screen) -> Unit = {}) {
         Core.recoveryCode { digits = it }
         RecoveryPrompt.seen(context)
     }
-    DisposableEffect(Unit) {
-        // The window stays secure with the screen block off (IMP-202).
-        val activity = context as? MainActivity
-        Core.secretViews += 1
-        activity?.secureWindow()
-        onDispose {
-            Core.secretViews -= 1
-            activity?.secureWindow()
-            digits?.fill('\u0000')
-        }
-    }
+    KeepSecure()
+    DisposableEffect(Unit) { onDispose { digits?.fill('\u0000') } }
 
     Column(Modifier.fillMaxSize()) {
         BackBar(stringResource(R.string.common_recovery_code), onBack = onBack)
@@ -136,20 +151,10 @@ fun RecoveryCodeScreen(onBack: () -> Unit, push: (Screen) -> Unit = {}) {
  */
 @Composable
 fun SecretDigitsScreen(title: String, note: String, onBack: () -> Unit, load: ((CharArray) -> Unit) -> Unit) {
-    val context = LocalContext.current
     var digits by remember { mutableStateOf<CharArray?>(null) }
     LaunchedEffect(Unit) { load { digits = it } }
-    DisposableEffect(Unit) {
-        // The window stays secure with the screen block off (IMP-202).
-        val activity = context as? MainActivity
-        Core.secretViews += 1
-        activity?.secureWindow()
-        onDispose {
-            Core.secretViews -= 1
-            activity?.secureWindow()
-            digits?.fill('\u0000')
-        }
-    }
+    KeepSecure()
+    DisposableEffect(Unit) { onDispose { digits?.fill('\u0000') } }
 
     Column(Modifier.fillMaxSize()) {
         BackBar(title, onBack = onBack)
@@ -400,12 +405,16 @@ fun ResetIdentityScreen(onBack: () -> Unit) {
     var fault by remember { mutableStateOf<String?>(null) }
     // A reset that runs takes no second start.
     var isRunning by remember { mutableStateOf(false) }
+    // A plain holder: the callback below reads it after the view left.
+    val hasLeft = remember { booleanArrayOf(false) }
+    DisposableEffect(Unit) { onDispose { hasLeft[0] = true } }
 
     val shown = result
     digits?.let { held ->
         val note = listOfNotNull(shown, stringResource(R.string.recovery_reset_code_note)).joinToString(" ")
         SecretDigitsScreen(stringResource(R.string.devices_new_recovery_code), note, onBack) { show ->
             show(held)
+            RecoveryPrompt.seen(context)
         }
         return
     }
@@ -462,16 +471,19 @@ fun ResetIdentityScreen(onBack: () -> Unit) {
 
                     isRunning = true
                     fault = null
-                    Core.resetIdentity(context) { done, code ->
+                    Core.resetIdentity(context, onFailed = { isRunning = false }) { done, code ->
+                        // No view shows the digits after the user left.
+                        if (hasLeft[0]) {
+                            code?.fill('\u0000')
+                            return@resetIdentity
+                        }
+
                         isRunning = false
                         if (done == null) {
                             fault = UiText.get(R.string.recovery_remove_other_devices)
                         } else {
                             result = done
-                            if (code != null) {
-                                RecoveryPrompt.seen(context)
-                                digits = code
-                            }
+                            if (code != null) digits = code
                         }
                     }
                 },

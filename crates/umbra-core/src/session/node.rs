@@ -308,6 +308,9 @@ pub enum ClientEvent {
     Carried {
         /// What the slot carried.
         slot: CoverSlot,
+        /// The number of the record, as [`ClientNode::carried_serial`] gave
+        /// it after the slot.
+        serial: u64,
     },
     /// A relay refused a `SEND` to a contact with `REJECTED`: the queue of
     /// the peer is gone, and the channel is dead (Part 3 §3.2.6).
@@ -364,8 +367,9 @@ pub enum ClientEvent {
         /// The sealed report.
         sealed: Vec<u8>,
     },
-    /// A hello went to a rendezvous queue, and its invitation waits for
-    /// flight 1 of the addressee (`DIS-087`).
+    /// A relay took a hello for a rendezvous queue, and its invitation
+    /// waits for flight 1 of the addressee (`DIS-087`). A hello that no
+    /// relay took gives [`ClientEvent::Rejected`].
     HelloSent {
         /// The handle that [`ClientNode::hello`] gave.
         handle: u64,
@@ -1097,6 +1101,8 @@ enum Waiting {
         queue: [u8; 32],
         step: u8,
     },
+    /// A `SEND` of the hello whose invitation waits on this queue.
+    Hello([u8; 32]),
     /// A `SEND` of flight 3 to this contact.
     LastFlight([u8; 32]),
     /// A `SEND` of the first ratchet record to this contact (`NET-292`).
@@ -1119,13 +1125,18 @@ enum Waiting {
         app: Zeroizing<Vec<u8>>,
         /// The item of a cover slot that the record carries for the
         /// caller, a batch of receipts or a digest, or none.
-        carries: Option<CoverSlot>,
+        carries: Option<Carriage>,
     },
     /// A record that a cover slot carries for the caller, before the node
     /// seals its `SEND`. [`Waiting::Node`] holds it from there on.
-    Carried(CoverSlot),
+    Carried(Carriage),
     Other,
 }
+
+/// The item of a cover slot that a record carries for the caller, and the
+/// number of that record. A record that a relay refuses for a long time can
+/// take its answer after the caller gave a later batch.
+type Carriage = (CoverSlot, u64);
 
 impl Waiting {
     /// Whether the command has no answer but a `NACK`.
@@ -1185,6 +1196,27 @@ const SUB_AGAIN_MAX: u64 = 30;
 
 /// The sends again of the `SUB` of one queue in a run.
 const SUB_AGAIN_TRIES: u32 = 8;
+
+/// The time over which a device counts the renewals of one contact that it
+/// answers, in seconds (`NET-384`).
+const RENEWAL_WINDOW: u64 = 3_600;
+
+/// The renewals of one contact that a device answers in that time. The
+/// second one serves a peer whose first bundle names a queue that is gone.
+const RENEWALS_IN_WINDOW: u32 = 2;
+
+/// A hello that no relay acknowledged yet (Part 9 §9.6). A run holds it,
+/// and the store holds its invitation alone.
+struct HelloSend {
+    /// The handle of the caller.
+    handle: u64,
+    /// The encoded rendezvous `QueueAddress` of the entry.
+    rendezvous: Vec<u8>,
+    /// The sealed envelope of `DIS-143`.
+    envelope: Vec<u8>,
+    /// Why the hello goes no more, until the next tick tells the caller.
+    failed: Option<Reject>,
+}
 
 /// The role of this device in a handshake that runs.
 enum Setup {
@@ -1321,7 +1353,7 @@ struct Contact {
     /// refused with `LIMIT` or `BUSY`. Each one holds the item of a cover
     /// slot that it carries. One goes again in a slot of the cover clock
     /// (`NET-071`, `NET-218`), and at no other time.
-    refused: VecDeque<(Zeroizing<Vec<u8>>, Option<CoverSlot>)>,
+    refused: VecDeque<(Zeroizing<Vec<u8>>, Option<Carriage>)>,
     /// The renewal guard that this device set for the contact (`NET-354`).
     guard: OwnGuard,
     /// The newest guard of the peer (`NET-354`).
@@ -1391,8 +1423,8 @@ struct KeptBundle {
     bundle: Zeroizing<Vec<u8>>,
     /// The time of its arrival, from which `INVITE_TTL` counts.
     since: u64,
-    /// Whether the user accepted it. Its handshake then starts, in this
-    /// run or in a later one.
+    /// Whether the user accepted it, or its proof needs no answer of the
+    /// user. Its handshake then starts, in this run or in a later one.
     accepted: bool,
 }
 
@@ -2157,6 +2189,12 @@ pub struct ClientNode {
     admitting: BTreeMap<u64, Box<QueueKeys>>,
     /// The contacts with a renewal handshake that runs, in either role.
     renewing: BTreeSet<[u8; 32]>,
+    /// The renewals that this device answered for each contact: the start
+    /// of the count, and the count (`NET-384`).
+    answered: BTreeMap<[u8; 32], (u64, u32)>,
+    /// The hellos of this run that no relay acknowledged, by the
+    /// `RecipientId` of the queue of their invitation.
+    hellos: BTreeMap<[u8; 32], HelloSend>,
     /// The contacts that take a new queue at the next check, whatever the
     /// age of their queue: a dead channel (`NET-182`), or a peer that moved
     /// while this device holds no address of its own queue (`NET-191`).
@@ -2178,9 +2216,9 @@ pub struct ClientNode {
     /// the next call, after the capsule of that `DEL` left: a run that
     /// ends before it sends the `DEL` again.
     del_left: Option<[u8; 32]>,
-    /// The time of the clock movement at which each duration of a rotation,
-    /// of an invitation, and of a `DEL` started again (`SCP-019`).
-    restarted_at: u64,
+    /// The number of the last record that a cover slot carried for the
+    /// caller.
+    carried_serial: u64,
     /// The contact whose `ACK` took the last acknowledgment slot.
     acked_last: Option<[u8; 32]>,
     /// The loop count and the forced replacements (Part 10 §10.4.2).
@@ -2191,9 +2229,9 @@ pub struct ClientNode {
     /// Whether the directory is provisional, which permits a chain of one
     /// operator (`NET-340`).
     bootstrap: bool,
-    /// The time of the last clock movement that the runtime saw. Each hole
-    /// timer that began before it starts again there (`SCP-019`).
-    clock_moved_at: u64,
+    /// Whether the device clock moved after the last check of the rotations
+    /// (`SCP-019`). The mark holds no time, because a clock can move back.
+    is_clock_moved: bool,
     /// The report queues of the manifest that verified: the address, and
     /// the key that a report seals to (`REL-168`).
     report_queues: Vec<([u8; QUEUE_ADDRESS_LEN], [u8; 32])>,
@@ -2371,6 +2409,8 @@ impl ClientNode {
             contacts: BTreeMap::new(),
             bare: BTreeMap::new(),
             rotating: BTreeSet::new(),
+            answered: BTreeMap::new(),
+            hellos: BTreeMap::new(),
             admitting: BTreeMap::new(),
             renewing: BTreeSet::new(),
             forced: BTreeSet::new(),
@@ -2379,13 +2419,13 @@ impl ClientNode {
             resent: BTreeMap::new(),
             subs_again: BTreeMap::new(),
             del_left: None,
-            restarted_at: 0,
+            carried_serial: 0,
             acked_last: None,
             faults: LinkFaults::default(),
             report_queues: Vec::new(),
             removed_links: Vec::new(),
             bootstrap: false,
-            clock_moved_at: 0,
+            is_clock_moved: false,
             background_report: false,
             report_build: None,
             clock: 0,
@@ -2960,10 +3000,9 @@ impl ClientNode {
         // peer still writes to. The age of a queue that the movement made
         // due starts again as well. Thus a jump of some months does not
         // move each queue of this device in one hour (`NET-018`).
-        // The mark moves after the restart, thus a restart that failed runs
+        // The mark goes after the restart, thus a restart that failed runs
         // again at the next check.
-        let restarts = self.clock_moved_at > self.restarted_at;
-        let moved_at = self.clock_moved_at;
+        let restarts = self.is_clock_moved;
         if restarts {
             let queues: Vec<[u8; 32]> = self.halves.keys().copied().collect();
             for queue in queues {
@@ -2981,7 +3020,7 @@ impl ClientNode {
                 });
             }
         }
-        self.restarted_at = moved_at;
+        self.is_clock_moved = false;
 
         let mut ended = Vec::new();
         let mut due: Vec<(bool, [u8; 32])> = Vec::new();
@@ -3050,6 +3089,12 @@ impl ClientNode {
                 self.moved.insert(*id);
             }
 
+            // CRY-153: a contact that sends nothing makes no skip, and its
+            // skipped keys still end at `SKIP_TTL`.
+            if held.channel.prune(now) {
+                self.moved.insert(*id);
+            }
+
             if held.stale {
                 // NET-180, NET-181: the renewals of a restore each wait
                 // for their own delay.
@@ -3079,7 +3124,14 @@ impl ClientNode {
 
             let is_swept = held.sweep_at != 0 && now >= held.sweep_at;
             if held.channel.previous().is_some() {
-                if now.saturating_sub(held.rotated_at) >= ROTATE_GRACE {
+                // NET-324: no record ends the hold when the relay lost the
+                // new queue, thus the hold ends here.
+                if self.forced.contains(id) {
+                    ended.push(*id);
+                    if held.channel.can_send() && !self.rotating.contains(id) {
+                        due.push((false, *id));
+                    }
+                } else if now.saturating_sub(held.rotated_at) >= ROTATE_GRACE {
                     ended.push(*id);
                 } else if held.channel.inbound().cursor().acked() == 0
                     && held.channel.can_send()
@@ -3184,7 +3236,9 @@ impl ClientNode {
         }
 
         for contact in accepted {
-            fault = fault.and(self.answer_kept(contact, rng));
+            if self.may_answer(&contact, now) {
+                fault = fault.and(self.answer_kept(contact, rng));
+            }
         }
         for contact in owed {
             fault = fault.and(self.send_guard(contact, now, rng));
@@ -3302,9 +3356,13 @@ impl ClientNode {
         inbound_relay: [u8; 32],
     ) -> Result<(), Error> {
         self.resends.remove(&queue);
-        self.held_records.retain(
-            |(_, waiting)| !matches!(waiting, Waiting::Flight { queue: held, .. } if *held == queue),
-        );
+        self.hellos.remove(&queue);
+        self.held_records.retain(|(_, waiting)| {
+            !matches!(
+                waiting,
+                Waiting::Flight { queue: held, .. } | Waiting::Hello(held) if *held == queue
+            )
+        });
         if let Some(contact) = renews {
             self.renewal_ended(&contact);
         }
@@ -3426,7 +3484,7 @@ impl ClientNode {
         rng: &mut R,
     ) -> Result<(), Error> {
         let Some((sealed, waiting)) = self.seal_flight(queue, rng)? else {
-            return Ok(());
+            return self.send_hello(queue, rng);
         };
 
         // One copy waits for a circuit at a time.
@@ -3434,6 +3492,45 @@ impl ClientNode {
             |(_, waiting)| !matches!(waiting, Waiting::Flight { queue: held, .. } if *held == queue),
         );
         self.send_sealed(sealed, waiting, rng)
+    }
+
+    /// Sends the hello whose invitation waits on `queue`, while no relay
+    /// acknowledged it (`NET-218`).
+    fn send_hello<R: CryptoRng + ?Sized>(
+        &mut self,
+        queue: [u8; 32],
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        // A half that sent a flight read the answer to its hello already.
+        let waits = self
+            .halves
+            .get(&queue)
+            .is_some_and(|half| half.step().is_none());
+        let Some(hello) = self.hellos.get_mut(&queue).filter(|_| waits) else {
+            return Ok(());
+        };
+
+        // DIS-181: each hello takes one size.
+        let sealed = QueueAddress::parse(&hello.rendezvous)
+            .map_err(Error::from)
+            .and_then(|to| {
+                Outbound::new(&to).seal_record_from(
+                    L6Kind::Hello,
+                    &hello.envelope,
+                    random(rng),
+                    umbra_wire::bucket::Bucket::B3,
+                )
+            });
+        // The entry came from a directory. One that takes no hello ends
+        // this hello and no run.
+        let Ok(sealed) = sealed else {
+            hello.failed = Some(Reject::Rejected);
+            return Ok(());
+        };
+
+        self.held_records
+            .retain(|(_, waiting)| !matches!(waiting, Waiting::Hello(held) if *held == queue));
+        self.send_sealed(sealed, Waiting::Hello(queue), rng)
     }
 
     /// Seals the record of [`ClientNode::send_flight`], or none when the
@@ -3471,22 +3568,26 @@ impl ClientNode {
             }
             (_, Some(contact)) if step == STEP_OFFER => {
                 let held = self.contacts.get(&contact).ok_or(Error::NoPath)?;
-                let record = offer(held.guard.seq, &held.guard.secret)?;
                 // NET-330: with a candidate address of the peer the bundle
                 // goes there. The channel takes no address from it: the
-                // end of the handshake gives one (`NET-190`).
+                // end of the handshake gives one (`NET-190`). A device that
+                // left the set can have written that address, thus the
+                // bundle carries no secret of the guard.
                 let candidate = held
                     .candidate
                     .as_ref()
                     .and_then(|candidate| QueueAddress::parse(&candidate.address).ok());
                 match candidate {
                     Some(address) => {
+                        let record = offer(0, &[0; 32])?;
                         Outbound::new(&address).seal_record(L6Kind::Renewal, &record, nonce)?
                     }
-                    None => held
-                        .channel
-                        .outbound()
-                        .seal_record(L6Kind::Renewal, &record, nonce)?,
+                    None => {
+                        let record = offer(held.guard.seq, &held.guard.secret)?;
+                        held.channel
+                            .outbound()
+                            .seal_record(L6Kind::Renewal, &record, nonce)?
+                    }
                 }
             }
             _ if half.resend.is_empty() => return Ok(None),
@@ -3604,10 +3705,8 @@ impl ClientNode {
             return Ok(Vec::new());
         }
 
-        // NET-327: an answer also runs while the relay makes its queue, or
-        // while that queue waits for a circuit or for a credential. A
-        // second bundle in that time starts no second one.
-        if self.answers_renewal(&contact) {
+        // The peer sends one bundle again until a relay acknowledges it.
+        if self.answers_bundle(&contact, bundle, &parsed.queue_address) {
             return Ok(Vec::new());
         }
 
@@ -3626,11 +3725,22 @@ impl ClientNode {
             && record.proof.is_some_and(|(_, secret)| {
                 umbra_crypto::ct_eq(&guard_commitment(secret), &held.peer_guard.commitment)
             });
-        if held.peer_guard.seq != 0 && !held.device && !opens {
+        let asks_user = held.peer_guard.seq != 0 && !held.device && !opens;
+        // NET-327: an answer also runs while the relay makes its queue, or
+        // while that queue waits for a circuit or for a credential. A
+        // second bundle in that time starts no second one.
+        let runs = self.answers_renewal(&contact);
+        if asks_user {
             let held = self.contacts.get_mut(&contact).ok_or(Error::NoPath)?;
+            // NET-355: a bundle with no proof takes the place of no bundle
+            // that runs, or that runs next.
+            if runs || held.kept.as_ref().is_some_and(|kept| kept.accepted) {
+                return Ok(Vec::new());
+            }
+
             // The newest bundle takes the place of one that waits, and the
             // user sees one question.
-            let asks = held.kept.as_ref().is_none_or(|kept| kept.accepted);
+            let asks = held.kept.is_none();
             held.kept = Some(KeptBundle {
                 bundle: Zeroizing::new(bundle.to_vec()),
                 since: now,
@@ -3643,20 +3753,27 @@ impl ClientNode {
             return Ok(asks.then_some(event).into_iter().collect());
         }
 
-        self.renewing.insert(contact);
-        // A record of a peer ends no run: with no queue for the answer the
-        // bundle drops, and the peer offers it again (`NET-326`).
-        let asked = self.make_queue(
-            Purpose::RenewAccept {
-                contact,
-                bundle: Zeroizing::new(bundle.to_vec()),
-            },
-            rng,
-        );
-        if asked.is_err() {
-            self.renewal_ended(&contact);
+        // NET-384: the contact holds the newest bundle that needs no answer
+        // of the user until its handshake holds a queue. A relay took the
+        // bundle, thus the peer sends it no more. An answer that runs, or a
+        // full count, leaves it to a later check.
+        let may_start = !runs && self.may_answer(&contact, now);
+        let held = self.contacts.get_mut(&contact).ok_or(Error::NoPath)?;
+        let earlier = held.kept.replace(KeptBundle {
+            bundle: Zeroizing::new(bundle.to_vec()),
+            since: now,
+            accepted: true,
+        });
+        self.moved.insert(contact);
+        if may_start {
+            self.answer_kept(contact, rng)?;
         }
-        Ok(Vec::new())
+
+        let ended = ClientEvent::RenewalAskEnded {
+            contact: ContactId(contact),
+        };
+        let was_asked = earlier.is_some_and(|kept| !kept.accepted);
+        Ok(was_asked.then_some(ended).into_iter().collect())
     }
 
     /// Whether a handshake that answers a bundle of `contact` runs, or
@@ -3674,6 +3791,52 @@ impl ClientNode {
                 .waiting
                 .values()
                 .any(|waiting| matches!(waiting, Waiting::Queue(keys) if answers(&keys.purpose)))
+    }
+
+    /// Whether the handshake that answers a bundle of `contact` answers this
+    /// one, whose queue is `address`.
+    fn answers_bundle(&self, contact: &[u8; 32], bundle: &[u8], address: &QueueAddress) -> bool {
+        let answers = |purpose: &Purpose| {
+            matches!(
+                purpose,
+                Purpose::RenewAccept { contact: held, bundle: running }
+                    if held == contact && running.as_slice() == bundle
+            )
+        };
+
+        self.halves.values().any(|half| {
+            half.renews == Some(*contact)
+                && matches!(half.setup, Setup::Accepting(_))
+                && half
+                    .outbound
+                    .as_ref()
+                    .is_some_and(|outbound| outbound.writes_to(address))
+        }) || self.deferred.iter().any(|(purpose, _)| answers(purpose))
+            || self.admitting.values().any(|keys| answers(&keys.purpose))
+            || self
+                .waiting
+                .values()
+                .any(|waiting| matches!(waiting, Waiting::Queue(keys) if answers(&keys.purpose)))
+    }
+
+    /// Whether this device may answer one more renewal of `contact` at
+    /// `now` (`NET-384`). Each answer leaves a queue that owes a `DEL`, and
+    /// one `DEL` leaves in a run.
+    fn may_answer(&self, contact: &[u8; 32], now: u64) -> bool {
+        self.answered.get(contact).is_none_or(|(since, count)| {
+            now.saturating_sub(*since) >= RENEWAL_WINDOW || *count < RENEWALS_IN_WINDOW
+        })
+    }
+
+    /// Counts one renewal of `contact` whose answer holds its queue.
+    fn count_answer(&mut self, contact: [u8; 32]) {
+        let now = self.clock;
+        let (since, count) = self.answered.entry(contact).or_insert((now, 0));
+        if now.saturating_sub(*since) >= RENEWAL_WINDOW {
+            *since = now;
+            *count = 0;
+        }
+        *count = count.saturating_add(1);
     }
 
     /// Whether a renewal bundle of a contact waits for the answer of the
@@ -3706,10 +3869,10 @@ impl ClientNode {
         self.answer_kept(contact.0, rng)
     }
 
-    /// Starts the handshake of the bundle that the user accepted, when
-    /// none runs for the contact (`NET-327`). The bundle stays in the
-    /// store until its handshake holds a queue, thus a run that ends first
-    /// loses no answer of the user.
+    /// Starts the handshake of the bundle that the user accepted, or that
+    /// needs no answer of the user, when none runs for the contact
+    /// (`NET-327`). The bundle stays in the store until its handshake holds
+    /// a queue, thus a run that ends first loses none.
     fn answer_kept<R: CryptoRng + ?Sized>(
         &mut self,
         contact: [u8; 32],
@@ -3746,12 +3909,36 @@ impl ClientNode {
         held.guard = OwnGuard::next(held.guard.seq, at, rng);
         held.guard_refused = false;
         self.moved.insert(*contact);
+        // NET-219: a new guard is a new record with a count of its own.
+        self.resent.remove(contact);
     }
 
     /// Sends the record of the guard of a contact while no relay
     /// acknowledged it (`NET-354`). It goes under the ratchet, behind the
     /// records that open the chains of a new channel (`NET-292`).
+    ///
+    /// One that a relay refused with `LIMIT` or `BUSY` goes again from a
+    /// slot of the cover clock alone (`NET-071`). Each send uses a position
+    /// of the ratchet, and a peer opens no record past a gap of `MAX_SKIP`.
     fn send_guard<R: CryptoRng + ?Sized>(
+        &mut self,
+        contact: [u8; 32],
+        now: u64,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        let has_ended = self
+            .resent
+            .get(&contact)
+            .is_some_and(|sent| *sent >= umbra_queue::params::SEND_MAX_ATTEMPTS);
+        if has_ended || self.resends.contains(&contact) {
+            return Ok(());
+        }
+
+        self.send_guard_in_slot(contact, now, rng)
+    }
+
+    /// As [`ClientNode::send_guard`], for a slot of the cover clock.
+    fn send_guard_in_slot<R: CryptoRng + ?Sized>(
         &mut self,
         contact: [u8; 32],
         now: u64,
@@ -3797,22 +3984,32 @@ impl ClientNode {
     /// (`NET-354`). The guard with the higher counter stays. After a
     /// handshake, the first guard under the new ratchet takes the place of
     /// the one that the handshake spent.
-    fn on_guard(&mut self, contact: [u8; 32], body: &[u8]) {
-        let Ok(guard) = RenewalGuard::parse(body) else {
-            return;
-        };
-        let Some(held) = self.contacts.get_mut(&contact).filter(|held| !held.device) else {
-            return;
-        };
-
-        if held.peer_guard.spent || guard.guard_seq > held.peer_guard.seq {
-            held.peer_guard = PeerGuard {
-                seq: guard.guard_seq,
-                commitment: guard.commitment,
-                spent: false,
-            };
-            self.moved.insert(contact);
+    ///
+    /// A bundle that waits for its turn passed under the earlier guard. A
+    /// device that left the set of the peer holds the secret of that guard,
+    /// thus the user answers for the bundle now (`NET-355`).
+    fn on_guard(&mut self, contact: [u8; 32], body: &[u8]) -> Option<ClientEvent> {
+        let guard = RenewalGuard::parse(body).ok()?;
+        let held = self
+            .contacts
+            .get_mut(&contact)
+            .filter(|held| !held.device)?;
+        if !held.peer_guard.spent && guard.guard_seq <= held.peer_guard.seq {
+            return None;
         }
+
+        held.peer_guard = PeerGuard {
+            seq: guard.guard_seq,
+            commitment: guard.commitment,
+            spent: false,
+        };
+        self.moved.insert(contact);
+
+        let kept = held.kept.as_mut().filter(|kept| kept.accepted)?;
+        kept.accepted = false;
+        Some(ClientEvent::RenewalAsked {
+            contact: ContactId(contact),
+        })
     }
 
     /// The renewal of a contact completed: the new channel replaces the
@@ -3908,6 +4105,12 @@ impl ClientNode {
             held.opens = !half.opening.is_empty();
             held.flight = finished.flight;
             held.refused.clear();
+            // An address of the old channel names a queue that this device
+            // reads no more, and the peer would take it (`NET-179`).
+            held.waiting_sends.retain(|(app, _)| {
+                AppMessage::parse(app, Channel::Pairwise)
+                    .map_or(true, |app| app.kind != AppKind::QueueAddress)
+            });
             // NET-356: the handshake spent the guard of the peer.
             held.peer_guard.spent = held.peer_guard.seq != 0;
             asked = held.kept.take().is_some_and(|kept| !kept.accepted);
@@ -4638,7 +4841,8 @@ impl ClientNode {
     /// §13.4 (`DIS-086`, `DIS-131`). The addressee that accepts sends
     /// flight 1 to the queue of that invitation, and a
     /// [`ClientEvent::ContactReady`] follows. A [`ClientEvent::HelloSent`]
-    /// with the same handle follows the send.
+    /// with the same handle follows when a relay took the hello, and a
+    /// [`ClientEvent::Rejected`] when its tries ended.
     pub fn hello<R: CryptoRng + ?Sized>(
         &mut self,
         entry_pk: &[u8],
@@ -5316,6 +5520,8 @@ impl ClientNode {
         for relay in unreachable {
             events.extend(self.release_held_groups(&relay));
         }
+        events.extend(self.end_lost_waits());
+        events.extend(self.settle_hellos());
 
         let is_left = self
             .slots
@@ -5326,6 +5532,115 @@ impl ClientNode {
         }
         if has_aged {
             events.push(ClientEvent::CircuitAged);
+        }
+        events
+    }
+
+    /// Ends the wait of each command whose circuit ended before its answer
+    /// came (`NET-322`). The run lives on with the other circuits, and no
+    /// relay answers such a command. A record that the node made goes again
+    /// in a slot of the cover clock (`NET-071`), and the runtime sends each
+    /// record of the user again itself. A `NEW` ends as one that a relay
+    /// refused. The runtimes of the other ranges hold waits of their own.
+    fn end_lost_waits(&mut self) -> Vec<ClientEvent> {
+        if self.range != Range::Queue || self.waiting.is_empty() {
+            return Vec::new();
+        }
+
+        let mut open: BTreeSet<u64> = BTreeSet::new();
+        for slot in &self.slots {
+            if let Circuit::Ready(session) = &slot.circuit {
+                open.extend(session.open_handles());
+            }
+        }
+        for held in &self.retiring {
+            open.extend(held.session.open_handles());
+        }
+        let lost: Vec<u64> = self
+            .waiting
+            .keys()
+            .filter(|handle| !open.contains(handle))
+            .copied()
+            .collect();
+
+        let mut events = Vec::new();
+        for handle in lost {
+            match self.waiting.remove(&handle) {
+                Some(Waiting::Queue(keys)) => {
+                    if let Some(slot) = self.slots.get_mut(keys.slot) {
+                        slot.reserved = slot.reserved.saturating_sub(1);
+                    }
+                    events.extend(self.queue_ended(keys.handle, &keys.purpose, Reject::Busy));
+                }
+                Some(Waiting::Flight { queue, .. } | Waiting::Hello(queue)) => {
+                    self.resends.insert(queue);
+                }
+                Some(
+                    Waiting::LastFlight(contact)
+                    | Waiting::Opening { contact, .. }
+                    | Waiting::Guard { contact, .. },
+                ) => {
+                    self.resends.insert(contact);
+                }
+                Some(Waiting::Node {
+                    contact,
+                    app,
+                    carries,
+                }) => {
+                    if let Some(held) = self.contacts.get_mut(&contact) {
+                        held.refused.push_back((app, carries));
+                        self.resends.insert(contact);
+                    }
+                }
+                Some(Waiting::Link(queue)) => {
+                    let setup = self.halves.get(&queue).and_then(|half| half.link.as_ref());
+                    events.extend(setup.map(|link| ClientEvent::Rejected {
+                        handle: link.handle,
+                        reason: Reject::Busy,
+                    }));
+                }
+                Some(Waiting::Blob(wait)) => events.push(ClientEvent::Rejected {
+                    handle: wait.handle,
+                    reason: Reject::Busy,
+                }),
+                _ => {}
+            }
+        }
+        events
+    }
+
+    /// Tells the caller of each hello whose tries ended, and ends its
+    /// invitation. A flight 1 of the addressee shows that the hello arrived,
+    /// also when its `QUOTA` did not.
+    fn settle_hellos(&mut self) -> Vec<ClientEvent> {
+        let mut settled = Vec::new();
+        for (queue, hello) in &self.hellos {
+            let is_answered = self
+                .halves
+                .get(queue)
+                .is_none_or(|half| half.step().is_some());
+            if is_answered || hello.failed.is_some() {
+                settled.push(*queue);
+            }
+        }
+
+        let mut events = Vec::new();
+        for queue in settled {
+            let Some(hello) = self.hellos.remove(&queue) else {
+                continue;
+            };
+            let handle = hello.handle;
+            let Some(reason) = hello.failed else {
+                events.push(ClientEvent::HelloSent { handle });
+                continue;
+            };
+
+            // An end whose stored form did not encode keeps the invitation
+            // in the store, and it ends at `INVITE_TTL`.
+            if let Some(half) = self.halves.remove(&queue) {
+                let _ = self.end_handshake(queue, None, half.inbound, half.inbound_relay);
+            }
+            events.push(ClientEvent::Rejected { handle, reason });
         }
         events
     }
@@ -6339,6 +6654,21 @@ impl ClientNode {
             }
         }
 
+        // A queue that waits for room has no circuit of its own, thus the
+        // build that it waited for starts again here.
+        if self.deferred.is_empty() {
+            self.rebuilds.remove(&ANY_RELAY);
+        }
+        let waits = self.rebuilds.get(&ANY_RELAY);
+        if !self.deferred.is_empty() && waits.is_none_or(|(_, at)| now >= *at) {
+            for rendezvous in [false, true] {
+                let started = self.build_for_deferred(rendezvous, now, rng);
+                if started.is_err() {
+                    result = started;
+                }
+            }
+        }
+
         self.current = current;
 
         // The records that could go now, by the relay of their queue.
@@ -6398,6 +6728,53 @@ impl ClientNode {
 
         self.current = current;
         result
+    }
+
+    /// Starts a circuit for the queues of one kind that wait for room, when
+    /// none builds (`NET-347`). A slot whose build failed takes the new one.
+    fn build_for_deferred<R: CryptoRng + ?Sized>(
+        &mut self,
+        rendezvous: bool,
+        now: u64,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        let of_kind = |purpose: &Purpose| matches!(purpose, Purpose::Rendezvous) == rendezvous;
+        if !self.deferred.iter().any(|(purpose, _)| of_kind(purpose)) {
+            return Ok(());
+        }
+
+        // DIS-015: a rendezvous circuit that never built waits for its own
+        // delay.
+        let class = self.delay_class;
+        let is_coming = |slot: &Slot| {
+            slot.rendezvous == rendezvous
+                && slot.class == class
+                && (matches!(slot.circuit, Circuit::Building { .. })
+                    || (rendezvous
+                        && matches!(slot.circuit, Circuit::None)
+                        && slot.chain.is_none()))
+        };
+        if self.slots.iter().any(is_coming) {
+            return Ok(());
+        }
+
+        let is_free = |slot: &Slot| {
+            slot.rendezvous == rendezvous
+                && slot.class == class
+                && matches!(slot.circuit, Circuit::None)
+                && slot.exit.is_none()
+                && slot.queues.is_empty()
+                && slot.reserved == 0
+        };
+        self.backs_off(ANY_RELAY, now);
+        match self.slots.iter().position(is_free) {
+            Some(index) => {
+                self.current = index;
+                self.build_current(rng)
+            }
+            None if rendezvous => self.add_rendezvous_circuit(rng),
+            None => self.add_circuit(None, rng),
+        }
     }
 
     /// Counts one more build again to `relay` at `now`, and sets the time
@@ -8352,10 +8729,10 @@ impl ClientNode {
             }
             Waiting::Opening { contact, late } => Waiting::Opening { contact, late },
             Waiting::Guard { contact, seq } => Waiting::Guard { contact, seq },
-            Waiting::Carried(slot) => Waiting::Node {
+            Waiting::Carried(carriage) => Waiting::Node {
                 contact,
                 app: Zeroizing::new(app.to_vec()),
-                carries: Some(slot),
+                carries: Some(carriage),
             },
             _ => Waiting::Node {
                 contact,
@@ -8367,6 +8744,17 @@ impl ClientNode {
         Ok(Queued::Sent)
     }
 
+    /// The number of the last record that a cover slot carried for the
+    /// caller. [`ClientEvent::Carried`] names it at the answer of the relay.
+    pub fn carried_serial(&self) -> u64 {
+        self.carried_serial
+    }
+
+    fn next_carried(&mut self, slot: CoverSlot) -> Waiting {
+        self.carried_serial = self.carried_serial.wrapping_add(1);
+        Waiting::Carried((slot, self.carried_serial))
+    }
+
     /// One slot of the cover clock (Part 3 §3.6.2). An acknowledgment that
     /// is due takes the slot (`NET-064`). With none, a client in the
     /// foreground makes a cover cell, and about one in five is a loop
@@ -8374,8 +8762,9 @@ impl ClientNode {
     /// `receipt` is a batch that is due for one contact, as an application
     /// record. It takes the slot when no `ACK` is due (`NET-065`), and the
     /// result says so. The caller keeps the batch until a
-    /// [`ClientEvent::Carried`] names the answer of the relay, and it gives
-    /// no second batch before.
+    /// [`ClientEvent::Carried`] names the answer of the relay to the record
+    /// of [`ClientNode::carried_serial`], and it gives no second batch
+    /// before.
     pub fn on_cover_slot<R: CryptoRng + ?Sized>(
         &mut self,
         makes_cover: bool,
@@ -8396,7 +8785,7 @@ impl ClientNode {
 
         if let Some((contact, app)) = receipt {
             if self.sends_now(&contact.0, rng) {
-                let carried = Waiting::Carried(CoverSlot::Receipt);
+                let carried = self.next_carried(CoverSlot::Receipt);
                 self.send_now(contact.0, app, carried, now, rng)?;
                 return Ok(CoverSlot::Receipt);
             }
@@ -8412,7 +8801,7 @@ impl ClientNode {
         // NET-065: a transparency digest after a report (DIS-029).
         if let Some((contact, app)) = digest {
             if self.sends_now(&contact.0, rng) {
-                let carried = Waiting::Carried(CoverSlot::Digest);
+                let carried = self.next_carried(CoverSlot::Digest);
                 self.send_now(contact.0, app, carried, now, rng)?;
                 return Ok(CoverSlot::Digest);
             }
@@ -8523,6 +8912,10 @@ impl ClientNode {
         while let Some(id) = self.resends.pop_first() {
             let sent = self.resent.entry(id).or_insert(1);
             if *sent >= umbra_queue::params::SEND_MAX_ATTEMPTS {
+                // NET-221: no run holds a hello for a later try.
+                if let Some(hello) = self.hellos.get_mut(&id) {
+                    hello.failed = Some(Reject::Limit);
+                }
                 continue;
             }
 
@@ -8535,7 +8928,7 @@ impl ClientNode {
             } else if self.contacts.contains_key(&id) {
                 self.send_closing(id, now, rng)?;
                 if self.next_handle == before {
-                    self.send_guard(id, now, rng)?;
+                    self.send_guard_in_slot(id, now, rng)?;
                 }
                 if self.next_handle == before {
                     self.send_refused(id, now, rng)?;
@@ -8709,8 +9102,8 @@ impl ClientNode {
     }
 
     /// Takes a clock movement of the device at `now`: the device clock moved
-    /// by more than `CLOCK_SKEW` against the monotonic source. Each hole
-    /// timer then runs from `now`, thus no `ACK` crosses a hole and no relay
+    /// by more than `CLOCK_SKEW` against the monotonic source. Each timer of
+    /// an `ACK` then runs from `now`, thus no `ACK` crosses a hole and no relay
     /// deletes a record on an interrupted duration (Part 1 `SCP-018` to
     /// `SCP-021`). The age of each skipped key of each contact starts again
     /// as well, thus no key goes before its record arrives (`CRY-098`).
@@ -8718,12 +9111,30 @@ impl ClientNode {
     /// The times of the circuits do not start again: the runtime moves them
     /// with [`ClientNode::circuit_clock_moved`] (`NET-370`).
     pub fn clock_moved(&mut self, now: u64) {
-        self.clock_moved_at = self.clock_moved_at.max(now);
+        self.is_clock_moved = true;
+        // A count that started at a later time would end at no check.
+        for (since, _) in self.answered.values_mut() {
+            *since = now;
+        }
+
+        // The store takes the new times with the next changes.
         for (id, contact) in &mut self.contacts {
-            // The store takes the new ages with the next changes.
             if contact.channel.clock_moved(now) {
                 self.moved.insert(*id);
             }
+        }
+        for (queue, held) in self.notify.iter_mut().chain(&mut self.rendezvous) {
+            if held.inbound.clock_moved(now) {
+                self.moved.insert(*queue);
+            }
+        }
+
+        // `rotate_due` stores each of these two at its restart.
+        for half in self.halves.values_mut() {
+            half.inbound.clock_moved(now);
+        }
+        for ending in self.ending.values_mut() {
+            ending.inbound.clock_moved(now);
         }
     }
 
@@ -8891,7 +9302,6 @@ impl ClientNode {
 
             let held = self.contacts.get_mut(&contact.0).ok_or(Error::NoPath)?;
             let channel = &mut held.channel;
-            channel.restart_hole(self.clock_moved_at);
             let Some((point, encoded)) =
                 channel.acknowledge_on(&queue, &session_pk, random(rng), now)?
             else {
@@ -8934,7 +9344,6 @@ impl ClientNode {
                 continue;
             };
 
-            ending.inbound.restart_hole(self.clock_moved_at);
             let Some((point, encoded)) =
                 ending.inbound.acknowledge(&session_pk, random(rng), now)?
             else {
@@ -8997,7 +9406,6 @@ impl ClientNode {
             Some(held) => held,
             None => self.rendezvous.get_mut(queue).ok_or(Error::NoPath)?,
         };
-        held.inbound.restart_hole(self.clock_moved_at);
         let Some((point, encoded)) = held.inbound.acknowledge(&session_pk, random(rng), now)?
         else {
             return Ok(false);
@@ -9019,7 +9427,11 @@ impl ClientNode {
     ) -> Result<Vec<ClientEvent>, Error> {
         self.clock = now;
         self.settle_del();
-        let (kind, value, _) = capsule::parse(bytes)?;
+        let (kind, value, used) = capsule::parse(bytes)?;
+        // WIR-002, WIR-223: a frame holds one capsule and no other byte.
+        if used != bytes.len() {
+            return Err(umbra_wire::Error::Malformed.into());
+        }
         if !self.resuming {
             return self.on_relay_capsule(kind, value, now, rng);
         }
@@ -9817,6 +10229,13 @@ impl ClientNode {
                     out.extend(self.candidate_offered(&queue));
                 }
             }
+            (Some(Waiting::Hello(queue)), Cmd::Quota) => {
+                self.resends.remove(&queue);
+                let sent = self.hellos.remove(&queue);
+                out.extend(sent.map(|hello| ClientEvent::HelloSent {
+                    handle: hello.handle,
+                }));
+            }
             (Some(Waiting::LastFlight(contact)), Cmd::Quota) => {
                 if let Some(held) = self.contacts.get_mut(&contact) {
                     held.flight = Vec::new();
@@ -9857,7 +10276,7 @@ impl ClientNode {
             // NET-054: the relay holds the batch of receipts or
             // the digest, and the caller erases it now.
             (Some(Waiting::Node { carries, .. }), Cmd::Quota) => {
-                out.extend(carries.map(|slot| ClientEvent::Carried { slot }));
+                out.extend(carries.map(|(slot, serial)| ClientEvent::Carried { slot, serial }));
             }
             // WIR-497: an answer of another kind to a `NEW` makes
             // no queue. The place on the circuit is free again, and
@@ -9971,6 +10390,23 @@ impl ClientNode {
                             contact: ContactId(contact),
                         });
                     }
+
+                    // NET-384: no flight 2 comes to an answer whose bundle
+                    // names a queue that is gone. The answer ends, and the
+                    // newer bundle that waits takes its turn.
+                    if offers.is_some() && step == FLIGHT_1 {
+                        if let Some(half) = self.halves.remove(&queue) {
+                            let Half {
+                                renews,
+                                inbound,
+                                inbound_relay,
+                                ..
+                            } = half;
+                            self.end_handshake(queue, renews, inbound, inbound_relay)?;
+                        }
+                        return Ok(out);
+                    }
+
                     // The same bytes go no more (`WIR-324`). A
                     // new address of the peer sends the bundle
                     // of a renewal again (`NET-330`).
@@ -9980,6 +10416,18 @@ impl ClientNode {
                     self.store_half(queue)?;
                     if step == STEP_OFFER {
                         out.extend(self.candidate_offered(&queue));
+                    }
+                } else {
+                    self.resends.insert(queue);
+                }
+                return Ok(out);
+            }
+            // NET-217, NET-218: a hello goes again as a flight does. The
+            // next tick tells the caller of one that goes no more.
+            Some(Waiting::Hello(queue)) => {
+                if matches!(reason, Reject::Rejected | Reject::Version) {
+                    if let Some(hello) = self.hellos.get_mut(&queue) {
+                        hello.failed = Some(reason);
                     }
                 } else {
                     self.resends.insert(queue);
@@ -10037,7 +10485,7 @@ impl ClientNode {
                             contact: ContactId(contact),
                         });
                     }
-                    out.extend(carries.map(|slot| ClientEvent::Carried { slot }));
+                    out.extend(carries.map(|(slot, serial)| ClientEvent::Carried { slot, serial }));
                 } else if let Some(held) = self.contacts.get_mut(&contact) {
                     // NET-071: it goes again in a slot of the
                     // cover clock, and at no record that arrives.
@@ -10396,7 +10844,7 @@ impl ClientNode {
                 token,
             } => {
                 let (inviter, bundle) = Inviter::issue(&identity, own_address(), rng)?;
-                let mut seal = || -> Result<Sealed, Error> {
+                let mut seal = || -> Result<Vec<u8>, Error> {
                     // DIS-132: a cross-relay token, or a proof of work.
                     let mut encoded = [0u8; crate::abuse::pow::SOLUTION_LEN];
                     let admission = match &token {
@@ -10418,21 +10866,13 @@ impl ClientNode {
                         profile: &profile,
                         admission,
                     };
-                    let envelope = crate::discovery::hello::seal(&entry_pk, &body, rng)?;
-                    let to = QueueAddress::parse(&rendezvous)?;
-                    // DIS-181: each hello takes one size.
-                    Outbound::new(&to).seal_record_from(
-                        L6Kind::Hello,
-                        &envelope,
-                        random(rng),
-                        umbra_wire::bucket::Bucket::B3,
-                    )
+                    crate::discovery::hello::seal(&entry_pk, &body, rng)
                 };
 
                 // The key of the entry came from a directory. One that
                 // seals no hello ends this call and no run: the queue made
                 // for it owes its `DEL`.
-                let Ok(sealed) = seal() else {
+                let Ok(envelope) = seal() else {
                     self.owe_del(inbound, queue_relay, false, self.clock, 0)?;
                     out.push(ClientEvent::Rejected {
                         handle: keys.handle,
@@ -10441,10 +10881,16 @@ impl ClientNode {
                     return Ok(out);
                 };
 
-                self.send_sealed(sealed, Waiting::Other, rng)?;
-                out.push(ClientEvent::HelloSent {
-                    handle: keys.handle,
-                });
+                // The hello leaves with the half below.
+                self.hellos.insert(
+                    ids.recipient_id,
+                    HelloSend {
+                        handle: keys.handle,
+                        rendezvous,
+                        envelope,
+                        failed: None,
+                    },
+                );
                 (Setup::Inviting(Box::new(inviter)), None, [0u8; 32], bundle)
             }
             // The notify queue, the rendezvous queue, and the rotation took
@@ -10457,7 +10903,8 @@ impl ClientNode {
                 let (inviter, bundle) = Inviter::issue(&identity, own_address(), rng)?;
                 (Setup::Inviting(Box::new(inviter)), None, [0u8; 32], bundle)
             }
-            Purpose::RenewAccept { bundle, .. } => {
+            Purpose::RenewAccept { bundle, contact } => {
+                self.count_answer(contact);
                 opening = alloc::vec![0u8; QUEUE_ADDRESS_LEN];
                 own_address().encode(&mut opening)?;
                 // The bundle came from the peer. One that gives no flight 1
@@ -10807,7 +11254,7 @@ impl ClientNode {
             }
         }
         if let Some(body) = guard_record {
-            self.on_guard(contact, &body);
+            out.extend(self.on_guard(contact, &body));
         }
         if skipped_more {
             self.bound_skipped();
@@ -10862,7 +11309,6 @@ impl ClientNode {
 
         let session_pk = self.session_pk()?;
         // A flight that the device read needs no second delivery.
-        half.inbound.restart_hole(self.clock_moved_at);
         if let Some((point, encoded)) = half.inbound.acknowledge(&session_pk, random(rng), now)? {
             half.inbound.acknowledged(point);
             self.queue_command(encoded, Waiting::Other)?;
@@ -12235,6 +12681,7 @@ mod tests {
         let now = net.now;
         let carried = ClientEvent::Carried {
             slot: CoverSlot::Receipt,
+            serial: 1,
         };
         // The relay refuses the record of the slot for the moment.
         net.busy = 1;
@@ -12256,6 +12703,41 @@ mod tests {
         // The `QUOTA` of the record names it, and the caller erases it.
         assert!(net.take(BOB).contains(&carried));
         assert_eq!(messages(&net.take(ALICE)), 1);
+    }
+
+    #[test]
+    fn a_late_answer_names_the_batch_of_its_own_record() {
+        let mut net = Net::new();
+        let [_, bob] = contacts(&mut net);
+        let now = net.now;
+        let give = |net: &mut Net, batch: &[u8], seed: u64| {
+            let slot = net
+                .node(BOB)
+                .on_cover_slot(false, Some((&bob, batch)), None, now, &mut Rng(seed))
+                .unwrap();
+            (slot, net.node(BOB).carried_serial())
+        };
+
+        // The record of the first batch has no answer yet when the caller
+        // gives the second batch.
+        let first = give(&mut net, &text(9), 3);
+        let second = give(&mut net, &text(10), 4);
+        assert_eq!(first.0, CoverSlot::Receipt);
+        assert_eq!(second.0, CoverSlot::Receipt);
+        assert_ne!(first.1, second.1);
+
+        // IMP-146: each answer names its own record, thus the caller erases
+        // no batch that no relay answered.
+        net.run();
+        let named: Vec<u64> = net
+            .take(BOB)
+            .iter()
+            .filter_map(|event| match event {
+                ClientEvent::Carried { serial, .. } => Some(*serial),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [first.1, second.1]);
     }
 
     #[test]
@@ -13189,6 +13671,30 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_moves_back_after_a_jump_starts_each_lifetime_again() {
+        let mut net = Net::new();
+        net.join(0x41, 3, None, &EXITS);
+        net.node(ALICE).invite(&mut Rng(3)).unwrap();
+        net.run();
+        let start = net.now;
+
+        // SCP-019: the clock jumps forward by years, and one check runs
+        // there. The movement back starts the lifetime again at the
+        // corrected time, and the invitation ends at its usual time.
+        let ahead = start + 10 * crate::identity::INVITE_TTL;
+        net.node(ALICE).clock_moved(ahead);
+        net.node(ALICE).rotate_due(ahead, &mut Rng(4)).unwrap();
+        net.node(ALICE).clock_moved(start);
+        net.node(ALICE).rotate_due(start, &mut Rng(5)).unwrap();
+
+        let last = start + crate::identity::INVITE_TTL - 1;
+        net.node(ALICE).rotate_due(last, &mut Rng(6)).unwrap();
+        assert_eq!(net.node(ALICE).halves.len(), 1);
+        net.node(ALICE).rotate_due(last + 1, &mut Rng(7)).unwrap();
+        assert!(net.node(ALICE).halves.is_empty());
+    }
+
+    #[test]
     fn a_link_fetch_waits_when_a_circuit_of_another_mode_reaches_its_relay() {
         let mut net = Net::new();
         net.join(0x41, 3, None, &EXITS);
@@ -13237,6 +13743,8 @@ mod tests {
         };
         let (_, bundle) = Inviter::issue(&identity, queue, &mut Rng(3)).unwrap();
         let bundle = record_of(&mut net, ALICE, &alice, &bundle, true);
+        // The relay holds the queue of the bundle, thus it takes flight 1.
+        hold_queue(&mut net, [0x31; 32]);
         let news = |net: &mut Net| {
             net.node(BOB)
                 .waiting
@@ -14485,6 +14993,395 @@ mod tests {
             .take(ALICE)
             .contains(&ClientEvent::ChannelRenewed { contact: alice }));
         assert!(!net.node(ALICE).is_stale(&alice));
+    }
+
+    #[test]
+    fn a_guard_that_a_relay_refused_with_busy_goes_again_from_a_slot_alone() {
+        let mut net = Net::new();
+        let [alice, bob] = contacts(&mut net);
+        let now = net.now;
+        net.node(ALICE)
+            .rotate_swept(&alice, now, &mut Rng(5))
+            .unwrap();
+        let at = net.node(ALICE).sweep_time(&alice).unwrap();
+        net.busy = 1;
+        net.now = at;
+        let sends = net.count(ALICE, Cmd::Send);
+        for seed in 6..12 {
+            net.node(ALICE)
+                .send_guard(alice.0, at, &mut Rng(seed))
+                .unwrap();
+            net.run();
+        }
+
+        // NET-071: each send uses a position of the ratchet, thus no check
+        // sends the record while it waits for its slot.
+        assert_eq!(net.count(ALICE, Cmd::Send), sends + 1);
+        assert!(own_guard(&mut net, ALICE, &alice).2);
+        assert!(net.node(ALICE).resend_one(at, &mut Rng(13)).unwrap());
+        net.run();
+        assert_eq!(held_guard(&mut net, BOB, &bob).0, 2);
+
+        // NET-219: a guard whose tries ended waits for the next run, and a
+        // new guard has a count of its own.
+        let tries = umbra_queue::params::SEND_MAX_ATTEMPTS;
+        net.node(ALICE).new_guard(&alice.0, at, &mut Rng(14));
+        net.node(ALICE).resent.insert(alice.0, tries);
+        net.node(ALICE)
+            .send_guard(alice.0, at, &mut Rng(15))
+            .unwrap();
+        net.run();
+        assert!(own_guard(&mut net, ALICE, &alice).2);
+        net.node(ALICE).new_guard(&alice.0, at, &mut Rng(16));
+        net.node(ALICE)
+            .send_guard(alice.0, at, &mut Rng(17))
+            .unwrap();
+        net.run();
+        assert_eq!(held_guard(&mut net, BOB, &bob).0, 4);
+    }
+
+    #[test]
+    fn a_new_queue_that_its_relay_lost_gives_its_place_in_the_grace() {
+        let mut net = Net::new();
+        let [alice, bob] = contacts(&mut net);
+        net.node(ALICE).rotate_now(&alice).unwrap();
+        rotate(&mut net, ALICE, &alice);
+        let (made, _, in_grace) = net.node(ALICE).inbound_queue(&alice).unwrap();
+        assert!(in_grace);
+
+        // The relay loses the new queue before Bob writes to it.
+        let sender = sender_of(&net, made);
+        net.queues.remove(&sender);
+        net.restart(ALICE);
+        net.run();
+        assert!(net.node(ALICE).forced.contains(&alice.0));
+
+        // NET-324: no grace of seven days holds the next queue back.
+        let start = net.now;
+        rotate(&mut net, ALICE, &alice);
+        assert_eq!(net.now, start);
+        net.take(ALICE);
+        net.node(BOB)
+            .send(&bob, &text(1), start, &mut Rng(11))
+            .unwrap();
+        net.run();
+        assert_eq!(messages(&net.take(ALICE)), 1);
+    }
+
+    #[test]
+    fn an_address_that_waits_on_a_dead_channel_does_not_leave_on_the_new_one() {
+        let mut net = Net::new();
+        let [alice, bob] = contacts(&mut net);
+        let old = QueueAddress {
+            relay_id: [3; 32],
+            sender_id: [0x77; 32],
+            qs_auth_sk: Secret::new([0x32; 32]),
+            qe: Secret::new([0x33; 32]),
+        };
+        let mut body = [0u8; QUEUE_ADDRESS_LEN];
+        old.encode(&mut body).unwrap();
+        let message = AppMessage {
+            kind: AppKind::QueueAddress,
+            msg_id: [9; 16],
+            sent_at: 0,
+            body: &body,
+        };
+        let mut app = alloc::vec![0u8; message.len()];
+        message.encode(&mut app).unwrap();
+        net.node(ALICE).mark_stale(&alice).unwrap();
+        let held = net.node(ALICE).contacts.get_mut(&alice.0).unwrap();
+        held.waiting_sends.push_back((app, None));
+        held.waiting_sends.push_back((text(1), None));
+
+        offer(&mut net, &alice);
+        assert!(renewed(&net.take(ALICE), alice));
+        let now = net.now;
+        net.node(ALICE)
+            .send(&alice, &text(2), now, &mut Rng(12))
+            .unwrap();
+        net.run();
+
+        // NET-179: Bob writes to the queue of the renewal. The record of
+        // the user still left.
+        assert_eq!(messages(&net.take(BOB)), 2);
+        let held = &net.node(BOB).contacts[&bob.0];
+        assert!(!held.channel.outbound().writes_to(&old));
+        assert!(held.candidate.is_none());
+    }
+
+    #[test]
+    fn a_command_whose_circuit_ended_holds_no_state_of_the_run() {
+        let mut net = Net::new();
+        let [alice, _] = contacts(&mut net);
+        let now = net.now;
+        let index = net
+            .node(ALICE)
+            .slots
+            .iter()
+            .position(Slot::is_ready)
+            .unwrap();
+
+        // The relay has the `NEW` of a renewal and of an invitation, and
+        // the record of a guard. The circuit ends before an answer comes.
+        net.node(ALICE).renewing.insert(alice.0);
+        net.node(ALICE)
+            .make_queue(Purpose::Renew { contact: alice.0 }, &mut Rng(4))
+            .unwrap();
+        let handle = net.node(ALICE).invite(&mut Rng(5)).unwrap();
+        net.node(ALICE).new_guard(&alice.0, now, &mut Rng(6));
+        net.node(ALICE)
+            .send_guard(alice.0, now, &mut Rng(7))
+            .unwrap();
+        let queues = |net: &mut Net| {
+            net.node(ALICE)
+                .waiting
+                .values()
+                .filter(|waiting| matches!(waiting, Waiting::Queue(_)))
+                .count()
+        };
+        assert_eq!(queues(&mut net), 2);
+        assert!(net.node(ALICE).end_lost_waits().is_empty());
+        for slot in &mut net.node(ALICE).slots {
+            slot.circuit = Circuit::None;
+        }
+
+        // NET-322: no answer comes, and each wait ends.
+        let events = net.node(ALICE).on_tick(now);
+        assert!(events.contains(&ClientEvent::Rejected {
+            handle,
+            reason: Reject::Busy
+        }));
+        let node = net.node(ALICE);
+        assert!(node.waiting.is_empty());
+        assert!(!node.renewing.contains(&alice.0));
+        assert_eq!(node.slots[index].reserved, 0);
+        assert!(node.resends.contains(&alice.0));
+    }
+
+    #[test]
+    fn a_queue_that_waits_for_room_has_a_new_circuit_after_a_build_that_failed() {
+        let mut net = Net::new();
+        net.join(0x41, 3, None, &EXITS);
+        net.parties[ALICE].down.extend(EXITS.map(|exit| [exit; 32]));
+        let room = u64::try_from(MAX_QUEUES_PER_SESSION).unwrap();
+        for seed in 0..=room {
+            net.node(ALICE).invite(&mut Rng(20 + seed)).unwrap();
+        }
+        net.run();
+        assert_eq!(net.take(ALICE).len(), MAX_QUEUES_PER_SESSION);
+        assert_eq!(net.node(ALICE).deferred.len(), 1);
+
+        // No relay answers the build of the second circuit.
+        let start = net.now;
+        net.node(ALICE).on_tick(start);
+        let now = start + CIRCUIT_BUILD_TIMEOUT;
+        net.node(ALICE).on_tick(now);
+        let slots = net.node(ALICE).slots.len();
+        net.parties[ALICE].down.clear();
+        net.run();
+        assert!(net.take(ALICE).is_empty());
+
+        // NET-347: the next tick builds again, in the same slot.
+        net.node(ALICE).rebuild_lost(now, &mut Rng(8)).unwrap();
+        net.run();
+        assert!(net
+            .take(ALICE)
+            .iter()
+            .any(|event| matches!(event, ClientEvent::Invitation { .. })));
+        assert!(net.node(ALICE).deferred.is_empty());
+        assert_eq!(net.node(ALICE).slots.len(), slots);
+    }
+
+    /// A renewal record of Alice with her guard, whose bundle names the
+    /// queue `tag` of relay 3. No relay holds that queue.
+    fn proved_offer(net: &mut Net, alice: &ContactId, tag: u8) -> Vec<u8> {
+        let bare = bare_offer(net, alice, tag);
+        let bundle = RenewalRecord::parse(&bare).unwrap().bundle.to_vec();
+        record_of(net, ALICE, alice, &bundle, true)
+    }
+
+    fn flights_to(net: &Net, tag: u8) -> usize {
+        net.log
+            .iter()
+            .filter(|(from, _, cmd, queue)| {
+                *from == BOB && *cmd == Cmd::Send && *queue == [tag; 32]
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_newer_bundle_of_a_renewal_runs_after_an_answer_that_no_queue_takes() {
+        let mut net = Net::new();
+        let [alice, bob] = contacts(&mut net);
+        let now = net.now;
+        let give = |net: &mut Net, record: &[u8], seed: u64| {
+            net.node(BOB)
+                .on_renewal(bob.0, record, now, &mut Rng(seed))
+                .unwrap()
+        };
+        let first = proved_offer(&mut net, &alice, 0x31);
+        let second = proved_offer(&mut net, &alice, 0x32);
+        let bare = bare_offer(&mut net, &alice, 0x33);
+        assert!(give(&mut net, &first, 4).is_empty());
+        assert!(give(&mut net, &second, 5).is_empty());
+        // NET-355: a bundle with no proof takes the place of neither.
+        assert!(give(&mut net, &bare, 6).is_empty());
+
+        // NET-384: the relay refuses flight 1 of the first answer, and the
+        // next check answers the newer bundle.
+        net.run();
+        assert_eq!((flights_to(&net, 0x31), flights_to(&net, 0x32)), (1, 0));
+        assert!(!net.node(BOB).renewing.contains(&bob.0));
+        net.node(BOB).rotate_due(now, &mut Rng(7)).unwrap();
+        net.run();
+        assert_eq!(flights_to(&net, 0x32), 1);
+        assert!(net.node(BOB).contacts[&bob.0].kept.is_none());
+
+        // The third one in the hour waits for the end of the hour.
+        let third = proved_offer(&mut net, &alice, 0x34);
+        assert!(give(&mut net, &third, 8).is_empty());
+        let last = now + RENEWAL_WINDOW - 1;
+        net.node(BOB).rotate_due(last, &mut Rng(9)).unwrap();
+        net.run();
+        assert_eq!(flights_to(&net, 0x34), 0);
+        net.now = last + 1;
+        net.node(BOB).rotate_due(last + 1, &mut Rng(10)).unwrap();
+        net.run();
+        assert_eq!(flights_to(&net, 0x34), 1);
+    }
+
+    #[test]
+    fn a_new_guard_sends_a_bundle_that_waits_to_the_user() {
+        let mut net = Net::new();
+        let [alice, bob] = contacts(&mut net);
+        let now = net.now;
+        net.node(BOB)
+            .answered
+            .insert(bob.0, (now, RENEWALS_IN_WINDOW));
+        let record = proved_offer(&mut net, &alice, 0x31);
+        net.node(BOB)
+            .on_renewal(bob.0, &record, now, &mut Rng(4))
+            .unwrap();
+        assert!(!net.node(BOB).renewal_asked(&bob));
+
+        // NET-357: Alice revoked a device, which holds the earlier secret.
+        net.node(ALICE).new_guard(&alice.0, now, &mut Rng(5));
+        net.node(ALICE)
+            .send_guard(alice.0, now, &mut Rng(6))
+            .unwrap();
+        net.run();
+        assert!(asked(&net.take(BOB), bob));
+        assert!(net.node(BOB).renewal_asked(&bob));
+    }
+
+    #[test]
+    fn a_bundle_to_a_candidate_address_carries_no_secret_of_the_guard() {
+        let mut net = Net::new();
+        let [alice, bob] = contacts(&mut net);
+        net.node(BOB).rotate_now(&bob).unwrap();
+        rotate(&mut net, BOB, &bob);
+        let own = net.node(BOB).contacts[&bob.0].own_address.clone();
+        let address = own.unwrap();
+        net.take(BOB);
+
+        // NET-330: a device that left the set can write a candidate
+        // address, thus the contact asks its user.
+        net.node(ALICE).mark_stale(&alice).unwrap();
+        let now = net.now;
+        net.node(ALICE)
+            .peer_candidate(&alice, &address, true, false, now, &mut Rng(40))
+            .unwrap();
+        offer(&mut net, &alice);
+        let events = net.take(BOB);
+        assert!(asked(&events, bob) && !renewed(&events, bob));
+        assert!(!renewed(&net.take(ALICE), alice));
+    }
+
+    /// A hello of Alice to the rendezvous queue `[0x55; 32]` of relay 3.
+    fn hello_of(net: &mut Net) -> u64 {
+        let entry = umbra_crypto::kem::KeyPair::generate(&mut Rng(40));
+        let to = QueueAddress {
+            relay_id: [3; 32],
+            sender_id: [0x55; 32],
+            qs_auth_sk: Secret::new([0x32; 32]),
+            qe: Secret::new([0x33; 32]),
+        };
+        let mut address = [0u8; QUEUE_ADDRESS_LEN];
+        to.encode(&mut address).unwrap();
+        net.node(ALICE)
+            .hello(
+                &entry.public().to_bytes(),
+                &address,
+                b"Alice",
+                1,
+                Some(&[7; 354]),
+                &mut Rng(41),
+            )
+            .unwrap()
+    }
+
+    /// A queue of another party that no client reads.
+    fn hold_queue(net: &mut Net, sender: [u8; 32]) {
+        net.queues.insert(
+            sender,
+            HeldQueue {
+                recipient: [0x56; 32],
+                seq: 0,
+                records: Vec::new(),
+                reader: None,
+            },
+        );
+    }
+
+    #[test]
+    fn a_hello_that_a_relay_refuses_with_busy_goes_again_in_a_slot() {
+        let mut net = Net::new();
+        net.join(0x41, 3, None, &EXITS);
+        hold_queue(&mut net, [0x55; 32]);
+        net.busy = 1;
+        let handle = hello_of(&mut net);
+        net.run();
+        // DIS-087: no relay took the hello, and the caller learns no more.
+        assert_eq!(net.take(ALICE), []);
+        let now = net.now;
+        assert!(net.node(ALICE).on_tick(now).is_empty());
+
+        // NET-218: it goes again from a slot of the cover clock.
+        assert!(net.node(ALICE).resend_one(now, &mut Rng(42)).unwrap());
+        net.run();
+        assert_eq!(net.take(ALICE), [ClientEvent::HelloSent { handle }]);
+        assert_eq!(net.queues[&[0x55; 32]].records.len(), 1);
+        assert!(!net.node(ALICE).resend_one(now, &mut Rng(43)).unwrap());
+        assert_eq!(net.node(ALICE).halves.len(), 1);
+    }
+
+    #[test]
+    fn a_hello_that_no_relay_takes_ends_with_an_event() {
+        // The rendezvous queue is gone, or its relay stays busy.
+        for (is_gone, reason) in [(true, Reject::Rejected), (false, Reject::Limit)] {
+            let mut net = Net::new();
+            net.join(0x41, 3, None, &EXITS);
+            if !is_gone {
+                hold_queue(&mut net, [0x55; 32]);
+                net.busy = u32::MAX;
+            }
+
+            let handle = hello_of(&mut net);
+            net.run();
+            let now = net.now;
+            for seed in 0..20 {
+                net.node(ALICE).resend_one(now, &mut Rng(seed)).unwrap();
+                net.run();
+            }
+
+            let events = net.node(ALICE).on_tick(now);
+            assert_eq!(events, [ClientEvent::Rejected { handle, reason }]);
+            assert!(net.node(ALICE).halves.is_empty());
+            assert!(net.node(ALICE).hellos.is_empty());
+            let tries = usize::try_from(umbra_queue::params::SEND_MAX_ATTEMPTS).unwrap();
+            let sends = if is_gone { 1 } else { tries };
+            assert_eq!(net.count(ALICE, Cmd::Send), sends);
+        }
     }
 
     #[test]

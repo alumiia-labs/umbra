@@ -10,7 +10,10 @@
 
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
-use umbra_core::directory::descriptor::{roles, RelayDescriptor, DESCRIPTOR_LEN, HOST_LEN};
+use umbra_core::directory::{
+    descriptor::{roles, RelayDescriptor, DESCRIPTOR_LEN, HOST_LEN},
+    EPOCH_SECONDS,
+};
 use umbra_crypto::hex;
 
 /// The first line and the last line of a join request.
@@ -24,6 +27,9 @@ pub const REQUEST_MAX: usize = 12 << 10;
 pub const HEAD_MAX: usize = 4 << 10;
 /// The requests that the inbox holds. A full inbox takes no new relay.
 pub const INBOX_MAX: usize = 500;
+/// The requests of one address that the inbox holds (`REL-233`). Each
+/// request can carry a new key, thus the address is the one bound of a party.
+pub const INBOX_PER_ADDRESS: usize = 4;
 
 /// The origin of an address: its autonomous system, and the country that
 /// the registry of that system states.
@@ -153,6 +159,8 @@ pub struct Caller<'a> {
     pub origin: Option<Origin>,
     /// The name of the operator of the network (`REL-128`).
     pub own_operator: Option<&'a str>,
+    /// The Unix time of the request.
+    pub now: u64,
 }
 
 fn is_name(text: &str) -> bool {
@@ -208,6 +216,15 @@ fn facts_of(body: &str) -> Option<(BTreeMap<&str, &str>, String)> {
     None
 }
 
+/// The address that the `public` line of a held request states.
+pub fn address_of(request: &str) -> Option<Ipv4Addr> {
+    let public = request
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("public="))?;
+
+    public.split(',').nth(1)?.parse().ok()
+}
+
 /// Checks a join request against its own descriptor and against the
 /// address that it came from (`REL-231`, `REL-232`). The error is one line
 /// for the operator of the relay.
@@ -221,6 +238,11 @@ pub fn check_join(text: &str, caller: Caller<'_>) -> Result<Accepted, &'static s
         .all(|b| b == b'\n' || b == b'\r' || (0x20..0x7f).contains(&b))
     {
         return Err("the request holds a character outside printable ASCII");
+    }
+    // `relay-admit.py` and a terminal start a new line at a lone carriage
+    // return, and the lines below do not. The owner would read other facts.
+    if text.replace("\r\n", "\n").contains('\r') {
+        return Err("the request holds a carriage return with no line feed");
     }
 
     let body = text
@@ -291,6 +313,13 @@ pub fn check_join(text: &str, caller: Caller<'_>) -> Result<Accepted, &'static s
     }
     if fact("role") == "entry" && (class == 0 || port != 443) {
         return Err("an entry relay takes port 443 and class 1 or more");
+    }
+
+    // REL-148: each client ignores the entry of a later epoch. A clock that
+    // is a little ahead at the end of an epoch passes.
+    let next_epoch = (caller.now / EPOCH_SECONDS).saturating_add(1);
+    if descriptor.valid_after > next_epoch {
+        return Err("the descriptor starts in a later epoch: set the clock of the relay");
     }
 
     // REL-231: the request comes from the address that the descriptor states.
@@ -596,6 +625,7 @@ pub(crate) mod tests {
                 country: None,
             }),
             own_operator: Some("umbra-project"),
+            now: 2 * EPOCH_SECONDS,
         }
     }
 
@@ -683,6 +713,47 @@ pub(crate) mod tests {
         )
         .is_err());
         assert!(check_join(&format!("{good}{}", " ".repeat(REQUEST_MAX)), caller()).is_err());
+    }
+
+    #[test]
+    fn a_lone_carriage_return_hides_no_line() {
+        let (relay_id, raw) = descriptor(1, roles::CHAIN, pin_host(&[9; 32]));
+        let good = request(&relay_id, &raw, &[]);
+
+        // `relay-admit.py` reads a second operator line here.
+        let hidden = good.replace("\nname=", "\nnote=x\roperator=bob\nname=");
+        assert!(check_join(&hidden, caller())
+            .unwrap_err()
+            .contains("carriage return"));
+
+        // The line ends of Windows pass, and so does the contact line of a
+        // relay before 0.61.
+        let windows = good
+            .replace("\nname=", "\ncontact=a@example.org\nname=")
+            .replace('\n', "\r\n");
+        let accepted = check_join(&windows, caller()).unwrap();
+        assert_eq!(address_of(&accepted.text), Some(ADDRESS));
+    }
+
+    #[test]
+    fn a_descriptor_of_a_later_epoch_is_refused() {
+        // The descriptor starts at epoch 1, and the clock is in epoch 0.
+        let (relay_id, raw) = descriptor(1, roles::CHAIN, pin_host(&[9; 32]));
+        let text = request(&relay_id, &raw, &[]);
+        let in_epoch_0 = Caller { now: 5, ..caller() };
+        assert!(check_join(&text, in_epoch_0).is_ok());
+
+        let key = SigningKey::from_seed(Secret::new([1; 32]));
+        let mut later = RelayDescriptor::parse(&raw).unwrap();
+        later.valid_after = 4;
+        let text = request(&relay_id, &later.sign(&key, &mut Zeros).unwrap(), &[]);
+        assert!(check_join(&text, caller()).unwrap_err().contains("clock"));
+
+        let in_epoch_3 = Caller {
+            now: 3 * EPOCH_SECONDS,
+            ..caller()
+        };
+        assert!(check_join(&text, in_epoch_3).is_ok());
     }
 
     #[test]

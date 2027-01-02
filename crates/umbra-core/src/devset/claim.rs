@@ -183,8 +183,9 @@ impl<'a> OwnerClaimRecord<'a> {
 pub struct Owned {
     /// The owner.
     pub owner: DeviceId,
-    /// The roster epoch and the claim sequence that named it; a roster
-    /// epoch ranks at claim sequence zero.
+    /// The roster epoch and the claim sequence that named it. A roster
+    /// epoch ranks at claim sequence zero, below each record that extends
+    /// it (`DEV-190`).
     pub at: (u64, u32),
     /// The signer of that claim, the tiebreak of `DEV-190`.
     pub signer: DeviceId,

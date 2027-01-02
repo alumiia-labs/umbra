@@ -39,7 +39,7 @@ use umbra_wire::app::{
 };
 use zeroize::Zeroizing;
 
-use super::{devices::DEVICE_PEERS, Client};
+use super::{devices::DEVICE_PEERS, own_delete::own_deletion, Client};
 use crate::{ConversationId, Error, Event, MsgRef};
 
 /// An item of mutable state that the owner of the channels publishes again:
@@ -56,7 +56,9 @@ pub(super) const SYNC_SENT: TableId = TableId(0x25);
 const ENGINE_KEY: &[u8] = b"engine";
 /// Each synced record of a conversation whose identity entry did not come
 /// yet, under a random row: the subject, the order of its arrival, its
-/// deadline or 0, whether the user wrote it, then the record (`DEV-294`).
+/// deadline or 0, a byte of flags, the source device, then the record
+/// (`DEV-294`). A row of an earlier build has no [`HELD_SOURCE`] and no
+/// source device.
 pub(super) const PAIRWISE_HELD: TableId = TableId(0x51);
 /// Each record that the engine took and the store did not take yet, in the
 /// commit of the engine (`DEV-013`).
@@ -65,6 +67,18 @@ pub(super) const SYNC_INBOX: TableId = TableId(0x52);
 const PAIRWISE_HELD_MAX: usize = 1_024;
 /// The time that a held record waits for its entry, in seconds.
 const PAIRWISE_HELD_AGE: u64 = 30 * 86_400;
+/// The flag of a held record that the user wrote.
+const HELD_FROM_USER: u8 = 0x01;
+/// The flag of a held record whose row names its source device.
+const HELD_SOURCE: u8 = 0x02;
+/// Each item of mutable state whose conversation this device does not hold
+/// yet, under its key and its kind: the time of its arrival in seconds, the
+/// kind, the length of the key, the key, then the value (`DEV-366`).
+pub(super) const ITEMS_HELD: TableId = TableId(0x59);
+/// The items that a device holds while their conversations wait.
+const ITEMS_HELD_MAX: usize = 1_024;
+/// The time that a held item waits for its conversation, in seconds.
+const ITEMS_HELD_AGE: u64 = 30 * 86_400;
 /// The prefix of the setting that marks a contact whose changed channel
 /// did not go to the other devices of the set yet. The conversation
 /// follows it.
@@ -113,6 +127,69 @@ pub(super) fn encode_synced(synced: &Synced) -> Vec<u8> {
         &synced.app,
     ]
     .concat()
+}
+
+/// One row of [`ITEMS_HELD`].
+struct HeldItem {
+    at: u64,
+    item: u8,
+    key: Vec<u8>,
+    value: Zeroizing<Vec<u8>>,
+}
+
+impl HeldItem {
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let key_len = u8::try_from(self.key.len()).map_err(|_| Error::Malformed)?;
+
+        Ok(Zeroizing::new(
+            [
+                self.at.to_be_bytes().as_slice(),
+                &[self.item, key_len],
+                &self.key,
+                &self.value,
+            ]
+            .concat(),
+        ))
+    }
+
+    fn decode(plain: &[u8]) -> Option<Self> {
+        let at = u64::from_be_bytes(plain.get(..8)?.try_into().ok()?);
+        let item = *plain.get(8)?;
+        let key_len = usize::from(*plain.get(9)?);
+        let (key, value) = plain.get(10..)?.split_at_checked(key_len)?;
+
+        Some(Self {
+            at,
+            item,
+            key: key.to_vec(),
+            value: Zeroizing::new(value.to_vec()),
+        })
+    }
+
+    /// The subject of the conversation, which starts the key of each kind.
+    fn subject(&self) -> Option<[u8; 32]> {
+        subject_in(&self.key)
+    }
+}
+
+fn subject_in(key: &[u8]) -> Option<[u8; 32]> {
+    key.get(..32)?.try_into().ok()
+}
+
+/// Whether an item belongs to a conversation, thus it waits for one that
+/// this device does not hold yet (`DEV-366`).
+fn waits_for_conversation(item: u8) -> bool {
+    matches!(
+        item,
+        ITEM_CONTACT_NAME
+            | umbra_core::devset::sync::ITEM_BLOCK
+            | super::alerts::ITEM_ALERT
+            | super::pins::ITEM_FLAGS
+            | super::drafts::ITEM_DRAFT
+            | super::pictures::ITEM_PET_AVATAR
+            | super::ITEM_READ_MARKER
+            | super::ITEM_VERIFICATION
+    )
 }
 
 fn decode_synced(bytes: &[u8]) -> Option<Synced> {
@@ -277,8 +354,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // DEV-275: a device that owns no channel has one peer, the device
         // that owns them (`DEV-308`), and its Lamport counter follows that
-        // peer. A device that the owner links starts at zero, and the
-        // first record of the owner seeds it.
+        // peer.
         if !self.owns_channels()? {
             let peers: Vec<DeviceId> = engine.peers().copied().collect();
             if let [owner] = peers.as_slice() {
@@ -297,6 +373,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                     .map(u64::from_be_bytes);
                 if let (Some(device), Some(counter)) = (device, counter) {
                     engine.start_peer_at(&device, counter);
+                }
+
+                // A snapshot of an earlier build holds no `lamport`, and
+                // the first record of the owner then seeds it.
+                let lamport = floor.get(24..32).and_then(|bytes| bytes.try_into().ok());
+                if let Some(lamport) = lamport {
+                    engine.start_lamport_at(u64::from_be_bytes(lamport));
                 }
             }
         }
@@ -560,9 +643,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     /// come yet (`DEV-294`).
     fn hold_pairwise_record<R: CryptoRng + ?Sized>(
         &mut self,
-        subject: &[u8; 32],
+        origin: &Origin,
+        source: &DeviceId,
         app: &[u8],
-        from_user: bool,
         expires_in: u32,
         now: u64,
         rng: &mut R,
@@ -584,14 +667,20 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // One record holds one row, thus a record that comes again takes
         // no second place.
-        let digest = umbra_crypto::hash::sha3_256(&[subject.as_slice(), app]);
+        let digest = umbra_crypto::hash::sha3_256(&[origin.subject.as_slice(), app]);
         let row = open.store.row_id(PAIRWISE_HELD, &digest);
+        let author = if origin.author == AUTHOR_USER {
+            HELD_FROM_USER
+        } else {
+            0
+        };
         let value = Zeroizing::new(
             [
-                subject.as_slice(),
+                origin.subject.as_slice(),
                 &order.to_be_bytes(),
                 &at.to_be_bytes(),
-                &[u8::from(from_user)],
+                &[HELD_SOURCE | author],
+                source,
                 app,
             ]
             .concat(),
@@ -654,7 +743,133 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         // DEV-299: a group record that a fault of the store kept.
-        self.replay_held_groups(rng)
+        self.replay_held_groups(rng)?;
+
+        self.replay_held_items(rng)
+    }
+
+    /// Keeps an item of mutable state whose conversation this device does
+    /// not hold yet (`DEV-366`). The engine took the item, thus no peer
+    /// gives it again. A later item of the same key takes its row.
+    fn hold_item<R: CryptoRng + ?Sized>(
+        &mut self,
+        item: u8,
+        key: &[u8],
+        value: &[u8],
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        // DEV-202: a device with no draft sync keeps no draft of another one.
+        if item == super::drafts::ITEM_DRAFT && !self.draft_sync()? {
+            return Ok(());
+        }
+
+        let held = HeldItem {
+            at: unix_now(),
+            item,
+            key: key.to_vec(),
+            value: Zeroizing::new(value.to_vec()),
+        };
+        let plain = held.encode()?;
+        let open = self.open_mut()?;
+        let row = open.store.row_id(ITEMS_HELD, &[&[item], key].concat());
+        let is_new = open.store.get(ITEMS_HELD, &row)?.is_none();
+        if is_new && open.store.count(ITEMS_HELD, None)? >= ITEMS_HELD_MAX {
+            return Ok(());
+        }
+
+        let mut batch = open.store.begin();
+        batch.put(ITEMS_HELD, row, None, &plain, rng)?;
+
+        Ok(batch.commit()?)
+    }
+
+    /// Drops the held item that a newer one of the same key replaces.
+    fn drop_held_item(&mut self, item: u8, key: &[u8]) -> Result<(), Error> {
+        let open = self.open_mut()?;
+        let row = open.store.row_id(ITEMS_HELD, &[&[item], key].concat());
+        if open.store.get(ITEMS_HELD, &row)?.is_none() {
+            return Ok(());
+        }
+
+        let mut batch = open.store.begin();
+        batch.delete(ITEMS_HELD, row);
+
+        Ok(batch.commit()?)
+    }
+
+    /// The held items with their rows, for `subject` alone when it is given.
+    /// A row that does not parse gives none.
+    fn held_items(&self, subject: Option<&[u8; 32]>) -> Result<Vec<(RowId, HeldItem)>, Error> {
+        Ok(self
+            .open_ref()?
+            .store
+            .list(ITEMS_HELD, None)?
+            .into_iter()
+            .filter_map(|(row, plain)| Some((row, HeldItem::decode(&Zeroizing::new(plain))?)))
+            .filter(|(_, held)| subject.is_none_or(|named| held.subject() == Some(*named)))
+            .collect())
+    }
+
+    fn delete_held_items(&mut self, rows: &[RowId]) -> Result<(), Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let open = self.open_mut()?;
+        let mut batch = open.store.begin();
+        for row in rows {
+            batch.delete(ITEMS_HELD, *row);
+        }
+
+        Ok(batch.commit()?)
+    }
+
+    /// Applies each held item of a conversation that this device holds by
+    /// now (`DEV-366`). A fault of the store keeps the rows for the next
+    /// run.
+    pub(super) fn apply_held_items<R: CryptoRng + ?Sized>(
+        &mut self,
+        subject: &[u8; 32],
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        let mut taken = Vec::new();
+        for (row, held) in self.held_items(Some(subject))? {
+            if let Err(error @ (Error::Storage | Error::Closed | Error::Locked | Error::Busy)) =
+                self.apply_mutable(held.item, &held.key, &held.value, rng)
+            {
+                return Err(error);
+            }
+
+            taken.push(row);
+        }
+
+        self.delete_held_items(&taken)
+    }
+
+    /// Applies the held items of each conversation that this device holds by
+    /// now, at the start of a run, and drops each one past `ITEMS_HELD_AGE`
+    /// (`DEV-366`).
+    fn replay_held_items<R: CryptoRng + ?Sized>(&mut self, rng: &mut R) -> Result<(), Error> {
+        let now = unix_now();
+        let mut old = Vec::new();
+        let mut subjects = std::collections::BTreeSet::new();
+        for (row, held) in self.held_items(None)? {
+            match held.subject() {
+                Some(subject) if now.saturating_sub(held.at) <= ITEMS_HELD_AGE => {
+                    subjects.insert(subject);
+                }
+                _ => old.push(row),
+            }
+        }
+
+        self.delete_held_items(&old)?;
+        for subject in subjects {
+            if self.conversation_of_subject(&subject)?.is_some() {
+                self.apply_held_items(&subject, rng)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Erases each held record whose period ended at `now`, of a contact
@@ -695,7 +910,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     }
 
     /// Stores each held record of a conversation whose identity entry came,
-    /// in order.
+    /// in order, and then applies its held items. A deletion for the devices
+    /// of the user goes after the other records, as in a batch (`DEV-093`).
     fn replay_pairwise_records<R: CryptoRng + ?Sized>(
         &mut self,
         subject: &[u8; 32],
@@ -710,6 +926,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         let mut held: Vec<(u64, RowId, super::Record)> = Vec::new();
+        let mut deletions = Vec::new();
+        let mut deletion_rows = Vec::new();
         let now = unix_now();
         for (row, plain) in self.open_ref()?.store.list(PAIRWISE_HELD, None)? {
             let plain = Zeroizing::new(plain);
@@ -721,8 +939,20 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             let order =
                 u64::from_be_bytes(field(32..40)?.try_into().map_err(|_| Error::Integrity)?);
             let at = u64::from_be_bytes(field(40..48)?.try_into().map_err(|_| Error::Integrity)?);
-            let from_user = field(48..49)? == [1];
-            let app = plain.get(49..).ok_or(Error::Integrity)?.to_vec();
+            let flags = *plain.get(48).ok_or(Error::Integrity)?;
+            let from_user = flags & HELD_FROM_USER != 0;
+            let (source, app) = if flags & HELD_SOURCE == 0 {
+                (None, plain.get(49..))
+            } else {
+                let source = field(49..65)?.try_into().map_err(|_| Error::Integrity)?;
+                (Some(source), plain.get(65..))
+            };
+            let app = app.ok_or(Error::Integrity)?.to_vec();
+            if let Some(deletion) = own_deletion(conversation, &app, from_user, source) {
+                deletions.push(deletion);
+                deletion_rows.push(row);
+                continue;
+            }
 
             // A timed record whose period ended stays gone (DEV-210).
             if at != 0 && at <= now {
@@ -758,10 +988,6 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             ));
         }
 
-        if held.is_empty() {
-            return Ok(());
-        }
-
         held.sort_by_key(|(order, _, _)| *order);
         let rows: Vec<(TableId, RowId)> = held
             .iter()
@@ -775,7 +1001,23 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // The held rows leave in the commit of their records. A stop
         // between two commits would apply each held edit a second time.
-        self.commit_held_records(&records, &rows, now.saturating_mul(1_000), rng)
+        let now_ms = now.saturating_mul(1_000);
+        if !rows.is_empty() {
+            self.commit_held_records(&records, &rows, now_ms, rng)?;
+        }
+
+        if !deletions.is_empty() {
+            self.take_own_deletions(deletions, now_ms, rng)?;
+            let open = self.open_mut()?;
+            let mut batch = open.store.begin();
+            for row in deletion_rows {
+                batch.delete(PAIRWISE_HELD, row);
+            }
+
+            batch.commit()?;
+        }
+
+        self.apply_held_items(subject, rng)
     }
 
     /// Publishes one item of mutable state to each device of the set
@@ -790,6 +1032,11 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         let Some(mut engine) = self.sync_engine()? else {
             return Ok(());
         };
+
+        // DEV-366: the change of the user is newer than an item that waits.
+        if waits_for_conversation(item) {
+            self.drop_held_item(item, key)?;
+        }
 
         let counter = engine.counter().saturating_add(1);
         let published =
@@ -1043,6 +1290,19 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         if item == ITEM_DELIVERY {
             return self.apply_delivery_item(key, value, rng);
         }
+
+        // DEV-366: the item can come before the entry or the state that
+        // makes its conversation.
+        if waits_for_conversation(item) {
+            let subject = subject_in(key).ok_or(Error::Malformed)?;
+            if self.conversation_of_subject(&subject)?.is_none() {
+                if self.is_removed_subject(&subject)? {
+                    return Ok(());
+                }
+
+                return self.hold_item(item, key, value, rng);
+            }
+        }
         if item == umbra_core::devset::sync::ITEM_BLOCK {
             return self.apply_block_item(key, value, rng);
         }
@@ -1058,7 +1318,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         match item {
             umbra_core::devset::sync::ITEM_CONTACT_REMOVED => {
-                self.apply_contact_removal(subject, rng)?
+                self.apply_contact_removal(subject, rng)?;
+
+                // DEV-341: no conversation of the subject comes again.
+                let rows: Vec<RowId> = self
+                    .held_items(Some(&subject))?
+                    .into_iter()
+                    .map(|(row, _)| row)
+                    .collect();
+                self.delete_held_items(&rows)?;
             }
             ITEM_IDENTITY_ENTRY => {
                 let entry = IdentityEntry::parse(value)?;
@@ -1108,7 +1376,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 }
             }
             ITEM_CHANNEL => self.apply_channel_entry(subject, value, rng)?,
-            ITEM_GROUP_STATE => self.on_group_state_item(subject, value)?,
+            ITEM_GROUP_STATE => self.on_group_state_item(subject, value, rng)?,
             super::alerts::ITEM_ALERT => self.apply_alert_item(&subject, value, rng)?,
             super::pins::ITEM_FLAGS => self.apply_flags_item(&subject, value, rng)?,
             super::drafts::ITEM_DRAFT => self.apply_draft_item(&subject, value, rng)?,
@@ -1469,20 +1737,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                     } else if origin.scope == SCOPE_GROUP {
                         // DEV-299: the state of the group is on its way on
                         // the chunk path, and its records wait for it.
-                        self.hold_group_record(&origin.subject, &inner, expires_in, now, rng)?;
+                        self.hold_group_record(&origin, source, &inner, expires_in, now, rng)?;
                     } else if self.is_removed_subject(&origin.subject)? {
                         // DEV-341: a record of a removed contact goes.
                     } else {
                         // DEV-294: the identity entry of the conversation
                         // comes as an item, and it can come after a record.
-                        self.hold_pairwise_record(
-                            &origin.subject,
-                            &inner,
-                            origin.author == AUTHOR_USER,
-                            expires_in,
-                            now,
-                            rng,
-                        )?;
+                        self.hold_pairwise_record(&origin, source, &inner, expires_in, now, rng)?;
                     }
                 }
                 Ok(Taken::Acknowledged) => acked = true,
@@ -1512,6 +1773,12 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                         }
                         _ => None,
                     };
+
+                    // An older item that still waits must not replace this
+                    // one later.
+                    if waits_for_conversation(item) {
+                        self.drop_held_item(item, &key)?;
+                    }
 
                     // An item that does not apply ends no batch. A fault of
                     // the store ends it, thus the engine commits no item
@@ -1651,7 +1918,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     }
 
     /// The records that an earlier run took from a sync channel and did
-    /// not store, with their rows (`DEV-013`).
+    /// not store, with their rows (`DEV-013`). A row takes its identifier
+    /// from a hash, thus the counter of each source gives the order of its
+    /// records again.
     pub(super) fn sync_inbox(&self) -> Result<(Vec<Synced>, Vec<RowId>), Error> {
         let mut out = Vec::new();
         let mut rows = Vec::new();
@@ -1662,6 +1931,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 out.push(synced);
             }
         }
+
+        out.sort_by_key(|synced| synced.origin);
 
         Ok((out, rows))
     }

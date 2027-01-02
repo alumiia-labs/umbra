@@ -9,7 +9,7 @@
 //! manifest before the data.
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     vec::Vec,
 };
@@ -1289,8 +1289,9 @@ struct Wanted {
     refusals: u32,
     /// The replicas that this fetch does not ask. It does not ask a relay
     /// inside its hold-off (`ATT-174`). It does not ask a hint that names no
-    /// relay or two relays of the consensus (`ATT-010`, `ATT-012`). The
-    /// chunk may sit there, thus the refusals of the others lose no file.
+    /// relay or two relays of the consensus (`ATT-010`, `ATT-012`), or a
+    /// relay that the consensus does not hold (`ATT-211`). The chunk may sit
+    /// there, thus the refusals of the others lose no file.
     left_out: u32,
 }
 
@@ -1375,14 +1376,20 @@ fn plan<R: CryptoRng + ?Sized>(
     rng: &mut R,
 ) -> Vec<Wanted> {
     let hints = HintIndex::new(relays.iter().map(|relay| relay.relay_id));
+    let known: BTreeSet<[u8; 32]> = relays.iter().map(|relay| relay.relay_id).collect();
     chunks
         .iter()
         .map(|chunk| {
-            let mut replicas = chunk.relay_ids.clone();
+            // ATT-211: a command to a relay that the set does not hold never
+            // leaves, and its silence would close the window.
+            let (mut replicas, absent): (Vec<[u8; 32]>, Vec<[u8; 32]>) = chunk
+                .relay_ids
+                .iter()
+                .partition(|relay| known.contains(*relay));
 
             // ATT-010, ATT-012: a hint that does not resolve is a replica
             // out of reach, and no statement that the chunk is gone.
-            let mut unresolved = 0usize;
+            let mut unresolved = absent.len();
             for hint in &chunk.hints {
                 match hints.resolve(hint) {
                     Ok(relay) if !replicas.contains(&relay) => replicas.push(relay),
@@ -1864,7 +1871,14 @@ impl ChunkFetch {
 
         let position = usize::try_from(index).map_err(|_| Error::Malformed)?;
         let chunk_ref = descriptor.refs.get(position).ok_or(Error::Malformed)?;
-        let mut replicas = alloc::vec![chunk_ref.relay_id];
+
+        // ATT-211: the relay of the reference can be out of the set too.
+        let mut replicas: Vec<[u8; 32]> = relays
+            .iter()
+            .map(|relay| relay.relay_id)
+            .filter(|relay| *relay == chunk_ref.relay_id)
+            .take(1)
+            .collect();
         for hint in &chunk_ref.replicas {
             let ids = relays.iter().map(|relay| relay.relay_id);
             if let Ok(relay) = resolve_hint(hint, ids) {
@@ -2086,6 +2100,29 @@ mod tests {
         assert_eq!(wanted[0].left_out, 1);
         refuse_each(&mut wanted[0]);
         assert!(!wanted[0].is_gone());
+    }
+
+    #[test]
+    fn a_relay_that_left_the_set_takes_no_fetch() {
+        // ATT-211: relay 1, which the refs name in full, left the set.
+        let set = [relay(2), relay(3)];
+        let none = HoldOffs::default();
+        let mut wanted = plan(&three_replicas(), &set, &none, 0, &mut Rng(1));
+        assert_eq!(wanted[0].order.len(), 2);
+        assert!(!wanted[0].order.contains(&[1; 32]));
+        assert_eq!(wanted[0].left_out, 1);
+        refuse_each(&mut wanted[0]);
+        assert!(!wanted[0].is_gone());
+
+        // The fetch of one chunk leaves it out too, and it keeps a relay
+        // that the set holds.
+        let (descriptor, _, _) = fetchable(1);
+        let fetch = ChunkFetch::new(&descriptor, 0, &set, &mut Rng(2)).unwrap();
+        assert_eq!(fetch.order.len(), 2);
+        assert!(!fetch.order.contains(&[1; 32]));
+        let all = [relay(1), relay(2), relay(3)];
+        let fetch = ChunkFetch::new(&descriptor, 0, &all, &mut Rng(2)).unwrap();
+        assert_eq!(fetch.order.len(), 3);
     }
 
     #[test]

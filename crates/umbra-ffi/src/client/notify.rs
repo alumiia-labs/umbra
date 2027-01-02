@@ -817,7 +817,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         Ok(true)
     }
 
-    /// Whether a queue is a notify queue of Part 8 §8.5.2.
+    /// Whether a queue is a rendezvous queue of a published entry.
     fn is_rendezvous_queue(&self, recipient_id: &[u8; 32]) -> Result<bool, Error> {
         let store = &self.open_ref()?.store;
         let row = store.row_id(super::discovery::RENDEZVOUS_STATE, recipient_id);
@@ -826,6 +826,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             .is_some())
     }
 
+    /// Whether a queue is a notify queue of Part 8 §8.5.2.
     fn is_notify_queue(&self, recipient_id: &[u8; 32]) -> Result<bool, Error> {
         let store = &self.open_ref()?.store;
         let row = store.row_id(super::NOTIFY_STATE, recipient_id);

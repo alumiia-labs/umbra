@@ -458,7 +458,7 @@ impl GroupCommand {
 /// What the task tells the caller.
 pub enum GroupUpdate {
     /// A replica that never accepted a record made a link-fault report,
-    /// which the next run of the queues sends (`GRP-197`).
+    /// which a run of the queues sends (`GRP-197`).
     Faults(Box<umbra_core::session::faults::LinkFaults>),
     /// The relay made the group queue.
     Created {

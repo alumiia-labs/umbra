@@ -2097,14 +2097,19 @@ impl Roster {
     /// names since a re-key moved it takes that re-key, which carries the
     /// role of the index before (`GRP-367`, `GRP-426`). Each granter, and
     /// each index that a re-key left, takes the same before that point,
-    /// back to the creator at index 0. The result is the path in chain
-    /// order and the position of each entry it holds; each other entry is
-    /// on no path and may go (`GRP-068`, `GRP-069`).
+    /// back to the creator at index 0. A later grant can lower a holder
+    /// that an entry of the path makes an owner. The first such grant goes
+    /// on the path too, because a verifier refuses the grant of an admin to
+    /// a holder that it takes for an owner (`GRP-448`). The result is the
+    /// path in chain order and the position of each entry it holds; each
+    /// other entry is on no path and may go (`GRP-068`, `GRP-069`).
     pub fn authority_path(&self, kept: &[&[u8]]) -> Result<(Vec<u8>, Vec<usize>), Error> {
         struct Link {
             epoch: u32,
             from: u16,
             to: u16,
+            /// The role of a grant, or none for a re-key.
+            role: Option<Role>,
             rekey_hash: Option<[u8; 32]>,
         }
 
@@ -2115,12 +2120,14 @@ impl Roster {
                     epoch: grant.chain.epoch_index,
                     from: grant.granter_index,
                     to: grant.grantee_index,
+                    role: Some(grant.role),
                     rekey_hash: None,
                 },
                 PathEntry::Rekey(record) => Link {
                     epoch: record.chain.epoch_index,
                     from: record.old_index,
                     to: record.new_index,
+                    role: None,
                     rekey_hash: Some(record.new_keys.roster_pk_hash),
                 },
             });
@@ -2147,6 +2154,17 @@ impl Roster {
                 })
                 .max_by_key(|(_, link)| link.epoch)
         };
+        let lowered = |holder: u16, after: u32| {
+            parsed
+                .iter()
+                .enumerate()
+                .filter(|(_, link)| {
+                    link.to == holder
+                        && link.epoch > after
+                        && link.role.is_some_and(|role| role < Role::Owner)
+                })
+                .min_by_key(|(_, link)| link.epoch)
+        };
 
         let mut needed = alloc::collections::BTreeSet::new();
         let mut work: Vec<(u16, u32)> = self
@@ -2159,8 +2177,21 @@ impl Roster {
             let Some((position, link)) = found else {
                 continue;
             };
-            if needed.insert(position) && link.from != 0 {
+            if !needed.insert(position) {
+                continue;
+            }
+            if link.from != 0 {
                 work.push((link.from, link.epoch));
+            }
+
+            // A re-key moves each role, thus it can make an owner too.
+            if link.role.is_some_and(|role| role < Role::Owner) {
+                continue;
+            }
+            if let Some((position, demotion)) = lowered(link.to, link.epoch) {
+                if needed.insert(position) && demotion.from != 0 {
+                    work.push((demotion.from, demotion.epoch));
+                }
             }
         }
 
@@ -3495,6 +3526,67 @@ pub(crate) mod tests {
         // holds no role.
         assert!(roster.path_backs(&[], &creator_pk, 2));
         assert!(!roster.path_backs(&path, &creator_pk, 1));
+    }
+
+    /// Applies each grant in turn, and keeps the entries of the authority
+    /// path alone after each one, as a client does. The result is the last
+    /// path.
+    fn path_after(
+        roster: &mut Roster,
+        grants: &[(u8, u16, u8, u16, Role)],
+    ) -> Result<Vec<u8>, Error> {
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        let mut path = Vec::new();
+        for (n, (granter, from, grantee, to, role)) in grants.iter().enumerate() {
+            let grant = grant_control(
+                roster,
+                &member(*granter),
+                *from,
+                &member(*grantee),
+                *to,
+                *role,
+            );
+            let now = (u64::try_from(n).unwrap() + 1) * 2 * 86_400;
+            roster.apply(&GroupControl::parse(&grant).unwrap(), *from, now)?;
+            kept.push(grant);
+
+            let entries: Vec<&[u8]> = kept.iter().map(Vec::as_slice).collect();
+            let (next, positions) = roster.authority_path(&entries)?;
+            path = next;
+            kept = positions.iter().map(|at| kept[*at].clone()).collect();
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn a_path_keeps_the_demotion_of_an_owner_that_an_admin_gives_a_role_again() {
+        let creator_pk = member(1).roster().verifying_key().to_bytes();
+        let kem = |seed: u8| member(seed).kem().public().to_bytes().to_vec();
+        let keys = [(0, kem(1)), (1, kem(2)), (2, kem(3)), (3, kem(4))];
+        let mut roster = three();
+        let add = add_control(&roster, &member(4), 3);
+        roster
+            .apply(&GroupControl::parse(&add).unwrap(), 0, 1)
+            .unwrap();
+
+        // GRP-448: the grant of `owner` to index 1 stays on the path for the
+        // role of index 2. Without the demotion, the grant of the admin at
+        // index 3 would change the role of an owner.
+        let path = path_after(
+            &mut roster,
+            &[
+                (1, 0, 2, 1, Role::Owner),
+                (2, 1, 3, 2, Role::Owner),
+                (1, 0, 4, 3, Role::Admin),
+                (1, 0, 2, 1, Role::Member),
+                (4, 3, 2, 1, Role::Moderator),
+            ],
+        )
+        .unwrap();
+        assert!(roster.unbacked(&path, &creator_pk).is_empty());
+        let joined = from_entries(&roster, roster.entries(), &keys, &path).unwrap();
+        assert_eq!(joined.member(1).unwrap().role, Role::Moderator);
+        assert_eq!(joined.member(2).unwrap().role, Role::Owner);
     }
 
     #[test]

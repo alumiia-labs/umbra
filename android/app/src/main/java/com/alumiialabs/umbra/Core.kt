@@ -489,10 +489,13 @@ object Core {
      * Starts the foreground service of the carrier (`NTF-116`). The platform
      * permits the start while a view is on the screen alone. An unlock, a
      * restore, or a link can end after the user left. Thus a start that
-     * has no view waits for the next one.
+     * has no view waits for the next one. A locked client whose process is
+     * new takes the watch of Direct mode here (`NTF-156`).
      */
     private fun holdCarrier(app: Context) {
-        if (carrierHolds || !isVisible || !wantsCarrier()) return
+        if (carrierHolds || !isVisible) return
+        if (!wantsCarrier() && !wantsWatch(app)) return
+
         DeliveryService.start(app)
     }
 
@@ -603,10 +606,11 @@ object Core {
 
             main.post {
                 canTakeOver = false
+                RecoveryPrompt.renewed(app)
                 connect(app, force = true)
                 readDevices()
                 refreshChats()
-                onDone(sink.chars)
+                giveIfOpen(sink.chars, onDone)
             }
         }
     }
@@ -1434,17 +1438,28 @@ object Core {
     fun eraseDevice(context: Context) {
         val app = context.applicationContext
         worker.execute {
-            handle?.let {
-                it.disconnect()
-                it.close()
-            }
+            // The drain thread calls the client until the process ends. A
+            // close here makes that call throw, and the process then ends
+            // before the wipe.
+            val client = handle
+            val unopened = waiting
+            client?.disconnect()
             handle = null
             waiting = null
 
             // NTF-137: the wake table lies outside the store.
             runCatching { WakeStore.delete(app) }
-            (app.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager)
+            val isErased = (app.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager)
                 .clearApplicationUserData()
+            if (isErased) return@execute
+
+            handle = client
+            waiting = unopened
+            main.post {
+                fault = UiText.get(R.string.core_not_erased)
+                refreshWake(app)
+                connect(app, force = true)
+            }
         }
     }
 
@@ -1564,6 +1579,7 @@ object Core {
             }
             is FfiEvent.Invitation -> invitation = event.link
             is FfiEvent.Refused -> fault = UiText.get(R.string.core_refused_relay)
+            is FfiEvent.RequestRefused -> fault = UiText.get(R.string.core_request_refused)
             // IDN-023: a fetch by a second party is an attack that the two
             // parties detect, thus the words name that cause first.
             is FfiEvent.InvitationGone -> fault = UiText.get(R.string.core_invitation_gone)
@@ -1951,9 +1967,9 @@ object Core {
         if (nowVisible && phase == Phase.Open) {
             // NTF-084: three blobs in a row did not open in this session.
             renewRoots(app)
-            // A carrier that had no view at the unlock starts now.
-            holdCarrier(app)
         }
+        // A carrier or a watch that had no view at its start starts now.
+        if (nowVisible) holdCarrier(app)
         if (nowVisible && !online && phase == Phase.Open) {
             retryDelayMs = FIRST_RETRY_MS
             connect(context)
@@ -2374,11 +2390,12 @@ object Core {
      * Resets the identity (Part 7 §7.7.1). The view gets the counts and the
      * digits of the new recovery code (`DEV-346`), or nothing when the core
      * refused. The network runs again under the new root, and the public
-     * links and the handle of the old root end.
+     * links and the handle of the old root end. `onFailed` runs after each
+     * other fault.
      */
-    fun resetIdentity(context: Context, onDone: (String?, CharArray?) -> Unit) {
+    fun resetIdentity(context: Context, onFailed: () -> Unit, onDone: (String?, CharArray?) -> Unit) {
         val app = context.applicationContext
-        call { client ->
+        call(onFailed) { client ->
             val sink = CharSink()
             val result = try {
                 val counts = client.resetIdentity(sink)
@@ -2393,12 +2410,13 @@ object Core {
 
             client.disconnect()
             main.post {
+                RecoveryPrompt.renewed(app)
                 connect(app, force = true)
                 for (link in publicLinks.toList()) retirePublicLink(link)
                 releaseHandle()
                 // A code that did not reach the sink shows in the view of
                 // the recovery code.
-                onDone(result, sink.chars.takeIf { it.isNotEmpty() })
+                giveIfOpen(sink.chars) { chars -> onDone(result, chars.takeIf { it.isNotEmpty() }) }
             }
         }
     }

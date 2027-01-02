@@ -142,12 +142,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         };
 
         self.limit_sends.insert(*message, (held.sends, held.first));
-        if now.saturating_sub(held.at) >= HOLD_RETRY {
+        // SCP-019: a stored time above `now` comes from a clock that moved
+        // back, and the wait starts again.
+        let at = held.at.min(now);
+        if now.saturating_sub(at) >= HOLD_RETRY {
             return Ok(false);
         }
 
         let conversation = self.conversation_of_message(message)?;
-        self.held_sends.insert(*message, (conversation, held.at));
+        self.held_sends.insert(*message, (conversation, at));
         self.set_full(conversation, true);
 
         Ok(true)
@@ -276,6 +279,11 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     /// send is a retransmission that takes a slot of the cover clock
     /// (`NET-071`), and [`Client::takes_slot`] says so to the send path.
     pub fn resend_held(&mut self, now: u64) -> Result<bool, Error> {
+        // SCP-019: a clock that moved back starts the wait again.
+        for (_, at) in self.held_sends.values_mut() {
+            *at = (*at).min(now);
+        }
+
         let due: Vec<MsgRef> = self
             .held_sends
             .iter()

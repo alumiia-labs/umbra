@@ -57,6 +57,9 @@ const BUCKETS: [Bucket; 4] = [Bucket::B0, Bucket::B1, Bucket::B2, Bucket::B3];
 pub struct QueueService {
     /// The invitations, by link identifier. A queue holds one at most.
     invitations: BTreeMap<[u8; LINK_ID_LEN], Invitation>,
+    /// The link identifiers of `invitations` by `RecipientId`, thus the end
+    /// of the invitation of one queue reads no other one.
+    invited: BTreeSet<([u8; 32], [u8; LINK_ID_LEN])>,
     queues: BTreeMap<[u8; 32], Queue>,
     /// `RecipientId` by `SenderId`.
     by_sender: BTreeMap<[u8; 32], [u8; 32]>,
@@ -72,9 +75,8 @@ pub struct QueueService {
     touched: BTreeMap<CircuitKey, BTreeSet<[u8; 32]>>,
     /// The last time that the wake states lost their idle entries.
     wakes_swept: u64,
-    /// The bytes of the records that the queues hold. Each new record adds
-    /// to it, and the sweep counts it again, thus a record that left
-    /// counts until the next sweep.
+    /// The bytes of the records that the queues hold. The sweep counts them
+    /// again, thus a record that expires counts until that sweep.
     held_bytes: usize,
     /// The queues under each handle of an NDR, which no binding of a watch
     /// names (`NTF-125`, `NTF-143`).
@@ -110,8 +112,8 @@ const DEPOSIT_SEEN_AGE: u64 = 3_600;
 const DEPOSIT_SEEN_MAX: usize = 65_536;
 
 /// The bytes of pairwise records that one relay holds in memory. A record
-/// above the bound gets `BUSY`. With no bound, the admissions of a party set
-/// the memory of the relay.
+/// above the bound gets `BUSY` (`NET-382`). With no bound, the admissions of
+/// a party set the memory of the relay.
 pub const QUEUE_RECORDS_MAX: usize = 256 << 20;
 
 /// The interval at which the wake states lose their idle entries, in seconds.
@@ -696,6 +698,11 @@ impl QueueService {
     /// stored form has a fault is dropped, and the others stay.
     pub fn restore(loaded: Loaded) -> Self {
         let mut service = QueueService {
+            invited: loaded
+                .invitations
+                .iter()
+                .map(|(link_id, held)| (held.recipient_id, *link_id))
+                .collect(),
             invitations: loaded.invitations,
             ..QueueService::default()
         };
@@ -744,10 +751,7 @@ impl QueueService {
             .collect();
 
         for link_id in gone {
-            service.invitations.remove(&link_id);
-            service
-                .changes
-                .push(StoreChange::InvitationDeleted { link_id });
+            service.end_invitation(link_id);
         }
 
         service
@@ -780,19 +784,27 @@ impl QueueService {
         self.changes.push(StoreChange::Invitation { link_id, held });
     }
 
+    /// Ends one invitation.
+    fn end_invitation(&mut self, link_id: [u8; LINK_ID_LEN]) {
+        if let Some(held) = self.invitations.remove(&link_id) {
+            self.invited.remove(&(held.recipient_id, link_id));
+        }
+
+        self.changes
+            .push(StoreChange::InvitationDeleted { link_id });
+    }
+
     /// Ends each invitation of a queue.
     fn end_invitations(&mut self, recipient_id: [u8; 32]) {
+        let of_queue = (recipient_id, [0; LINK_ID_LEN])..=(recipient_id, [0xFF; LINK_ID_LEN]);
         let ended: Vec<_> = self
-            .invitations
-            .iter()
-            .filter(|(_, held)| held.recipient_id == recipient_id)
-            .map(|(link_id, _)| *link_id)
+            .invited
+            .range(of_queue)
+            .map(|(_, link_id)| *link_id)
             .collect();
 
         for link_id in ended {
-            self.invitations.remove(&link_id);
-            self.changes
-                .push(StoreChange::InvitationDeleted { link_id });
+            self.end_invitation(link_id);
         }
     }
 
@@ -910,9 +922,7 @@ impl QueueService {
                 // IDN-023: the first fetch takes the blob and locks the
                 // queue. A second fetch finds no link.
                 let recipient_id = held.recipient_id;
-                self.invitations.remove(&link_id);
-                self.changes
-                    .push(StoreChange::InvitationDeleted { link_id });
+                self.end_invitation(link_id);
 
                 if let Some(queue) = self.queues.get_mut(&recipient_id) {
                     queue.lock_sender(lock_pk);
@@ -1121,7 +1131,11 @@ impl QueueService {
                     return Ok(Vec::new());
                 }
 
+                let before = queue.bytes();
                 queue.ack(seq);
+                let erased = before.saturating_sub(queue.bytes());
+                self.held_bytes = self.held_bytes.saturating_sub(erased);
+
                 self.changes.push(StoreChange::Acked { recipient_id, seq });
                 Ok(Vec::new())
             }
@@ -1182,6 +1196,7 @@ impl QueueService {
                 };
 
                 self.invitations.insert(link_id, held.clone());
+                self.invited.insert((recipient_id, link_id));
                 self.invitation_changed(link_id, held);
                 Ok(vec![answer(circuit, command, Cmd::Ilink, &link_id)])
             }
@@ -1207,6 +1222,7 @@ impl QueueService {
 
                 // WIR-039 to WIR-042: no identifier of the queue stays.
                 if let Some(queue) = self.queues.remove(&recipient_id) {
+                    self.held_bytes = self.held_bytes.saturating_sub(queue.bytes());
                     self.by_sender.remove(&queue.keys().sender_id);
                     self.forget_notifier(&recipient_id, &queue);
                     drop(queue.delete());
@@ -1319,9 +1335,7 @@ impl QueueService {
             .map(|(link_id, _)| *link_id)
             .collect();
         for link_id in ended {
-            self.invitations.remove(&link_id);
-            self.changes
-                .push(StoreChange::InvitationDeleted { link_id });
+            self.end_invitation(link_id);
         }
 
         for queue in self.queues.values_mut() {
@@ -2017,6 +2031,61 @@ mod tests {
 
         bench.send(Cmd::Unsub, ids.recipient_id, &[], &qr).unwrap();
         assert!(bench.drains.is_empty());
+    }
+
+    #[test]
+    fn a_record_that_an_ack_or_a_del_erased_counts_no_more() {
+        let mut bench = Bench::new();
+        let (ids, qr, qs) = bound_queue(&mut bench);
+        let record = vec![0x55; Bucket::B0.l6_record()];
+        let before = bench.service.held_bytes;
+
+        for _ in 0..3 {
+            bench.send(Cmd::Send, ids.sender_id, &record, &qs).unwrap();
+        }
+        assert_eq!(bench.service.held_bytes, before + 3 * record.len());
+
+        // Before this, an erased record counted until the next sweep. One
+        // queue then held the relay at `QUEUE_RECORDS_MAX`.
+        let last = bench.service.queues[&ids.recipient_id].next_seq() - 1;
+        let acked = (last - 1).to_be_bytes();
+        bench.send(Cmd::Ack, ids.recipient_id, &acked, &qr).unwrap();
+        assert_eq!(bench.service.held_bytes, record.len());
+
+        bench.send(Cmd::Del, ids.recipient_id, &[], &qr).unwrap();
+        assert_eq!(bench.service.held_bytes, 0);
+    }
+
+    #[test]
+    fn the_end_of_the_invitation_of_one_queue_ends_no_other_one() {
+        let mut bench = Bench::new();
+        let (ids, qr, _) = bound_queue(&mut bench);
+        let other = StaticSecret::from([0x77; 32]);
+        let (other_ids, _) = new_queue(&mut bench, &other, &other).unwrap();
+
+        bench
+            .send(Cmd::Ires, other_ids.recipient_id, &[], &other)
+            .unwrap();
+
+        // A second `IRES` takes the place of the first one.
+        for _ in 0..2 {
+            bench.send(Cmd::Ires, ids.recipient_id, &[], &qr).unwrap();
+            assert_eq!(bench.service.invitations.len(), 2);
+            assert_eq!(bench.service.invited.len(), 2);
+        }
+
+        bench.send(Cmd::Del, ids.recipient_id, &[], &qr).unwrap();
+        let left: Vec<_> = bench
+            .service
+            .invitations
+            .values()
+            .map(|held| held.recipient_id)
+            .collect();
+        assert_eq!(left, [other_ids.recipient_id]);
+        assert_eq!(bench.service.invited.len(), 1);
+
+        bench.service.sweep(NOW + INVITE_RESERVE_TTL);
+        assert!(bench.service.invitations.is_empty() && bench.service.invited.is_empty());
     }
 
     #[test]

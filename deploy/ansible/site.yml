@@ -11,10 +11,14 @@
 # A second run changes nothing that is there already: no key is made again.
 #
 #   ansible-playbook site.yml
+#
+# Each play has force_handlers. Without it, a task that fails drops the
+# restarts that wait, and the next run sees no change and restarts nothing.
 
 - name: Each server
   hosts: all
   become: true
+  force_handlers: true
   roles:
     - common
     - hardening
@@ -34,18 +38,21 @@
 - name: The notification server
   hosts: ndr
   become: true
+  force_handlers: true
   roles:
     - ndr
 
 - name: The directory
   hosts: directory
   become: true
+  force_handlers: true
   roles:
     - directory
 
 - name: Phase 1 of each relay
   hosts: relays
   become: true
+  force_handlers: true
   # One server at a time: a new binary or a changed setting restarts the
   # relays of a server here, and the others stay up. A server whose relay
   # does not come back stops the run.
@@ -57,6 +64,7 @@
 - name: The signer
   hosts: signer
   become: true
+  force_handlers: true
   roles:
     - signer
     - intake
@@ -66,6 +74,7 @@
 - name: Phase 2 of each relay
   hosts: relays
   become: true
+  force_handlers: true
   # One server at a time, thus a restart of its relays leaves the others up.
   serial: 1
   max_fail_percentage: 0

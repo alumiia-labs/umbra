@@ -1030,6 +1030,8 @@
     <string name="core_directory_malformed">That is no link or handle.</string>
     <!-- %1$s holds the technical name of the fault. -->
     <string name="core_did_not_work">That did not work: %1$s.</string>
+    <!-- The platform refused the wipe of the app. -->
+    <string name="core_not_erased">The device erased nothing. Clear the storage of UMBRA in the settings of the device.</string>
 
     <!-- Core: pictures -->
     <string name="core_image_did_not_fit">That image did not fit.</string>
@@ -1070,6 +1072,7 @@
     <string name="core_restore_failed">The restore failed: %1$s.</string>
 
     <!-- Core: invitations and verification -->
+    <string name="core_request_refused">No relay took your contact request. Send it again.</string>
     <string name="core_refused_relay">This build cannot reach the relay of that link.</string>
     <string name="core_invitation_gone">This link gives no invitation. A second party opened it first, or it is older than 14 days. Tell your contact, and ask for a new link.</string>
     <string name="core_verify_no_code">The two devices made no code.</string>

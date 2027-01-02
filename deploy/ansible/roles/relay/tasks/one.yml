@@ -47,14 +47,23 @@
     state: started
     daemon_reload: true
 
-# A relay reads its next layer and its replicas at its start, thus a relay
-# set with a relay more or less takes a restart of each relay; the play
-# goes one server at a time.
-- name: "The relay {{ relay.name }} takes a changed relay set"
-  ansible.builtin.command:
-    cmd: "/usr/local/sbin/umbra-restart umbra-relay@{{ relay.name }}.service {{ relay.port }}"
-  when: hostvars[groups['signer'][0]].umbra_relay_set.changed | default(false)
-  changed_when: true
+# An earlier run can stop between the copy of a new binary and the restart.
+# This run then copies nothing and notifies no restart. Thus the file that
+# the process runs decides. A process with no PID takes the new binary at
+# its next start.
+- name: "The relay {{ relay.name }} runs the installed binary"
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      unit=umbra-relay@{{ relay.name }}.service
+      pid=$(systemctl show --value -p MainPID "$unit")
+      if [ "$pid" = 0 ] || [ "/proc/$pid/exe" -ef /usr/local/bin/umbra-relay ]; then
+          exit 0
+      fi
+      /usr/local/sbin/umbra-restart "$unit" {{ relay.port }}
+      echo restarted
+  register: umbra_relay_binary
+  changed_when: "'restarted' in umbra_relay_binary.stdout"
 
 - name: "The relay {{ relay.name }} answers on its port"
   ansible.builtin.wait_for:

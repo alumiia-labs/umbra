@@ -209,7 +209,8 @@ impl ClientLink {
     /// sends in order over TLS, thus one count serves. A sequence above the
     /// count is no fault here: a relay that drops one cell breaks the
     /// circuit of that cell alone, and the other circuits of the session
-    /// continue. The counts of the next resume show the loss (`WIR-544`).
+    /// continue. The count moves past the gap, thus the next resume shows
+    /// only a loss after the last frame (`WIR-544`).
     pub fn receive<'a>(&mut self, capsule_value: &'a [u8]) -> Result<Option<&'a [u8]>, Error> {
         let (frame, _) = SessionFrame::parse(capsule_value)?;
         if frame.session_id != self.id {

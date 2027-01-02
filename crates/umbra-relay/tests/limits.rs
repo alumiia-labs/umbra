@@ -11,14 +11,20 @@
     missing_docs
 )]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
-use umbra_relay::server::{accept_loop, tls_acceptor, Carried, ConnectionLimits};
+use umbra_relay::server::{accept_loop, tls_acceptor, Carried, ConnectionLimits, Input};
 use umbra_transport::{native, Dial};
 
 fn fixture(name: &str) -> String {
@@ -278,9 +284,14 @@ async fn one_address_holds_its_connections_and_the_address_of_a_relay_holds_more
 
     // The node of this test holds each link open: it keeps what the link
     // sent it, the writer of the link among it.
+    let closed = Arc::new(AtomicUsize::new(0));
+    let closes_seen = closed.clone();
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Some(input) = inputs.recv().await {
+            if matches!(input, Input::Closed { .. }) {
+                closes_seen.fetch_add(1, Ordering::Relaxed);
+            }
             held.push(input);
         }
     });
@@ -337,4 +348,8 @@ async fn one_address_holds_its_connections_and_the_address_of_a_relay_holds_more
     }
 
     assert_eq!(open, 2);
+
+    // The node learns of the end of the third one. Before this, it kept the
+    // session and the circuits of that link.
+    assert_eq!(closed.load(Ordering::Relaxed), 1);
 }

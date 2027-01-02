@@ -155,3 +155,8 @@
     - avahi-daemon
     - cups
   failed_when: false
+
+# The next role gets the certificate, and that fails while the server has no
+# A record. SSH takes its settings before that.
+- name: The settings of the hardening apply now
+  ansible.builtin.meta: flush_handlers

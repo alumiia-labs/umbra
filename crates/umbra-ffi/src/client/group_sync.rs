@@ -10,7 +10,10 @@
 //! (`DEV-261`).
 
 use umbra_core::{
-    devset::sync::{group_subject, ITEM_GROUP_REKEY, ITEM_GROUP_STATE},
+    devset::{
+        sync::{group_subject, Origin, AUTHOR_USER, ITEM_GROUP_REKEY, ITEM_GROUP_STATE},
+        DeviceId,
+    },
     group::state::Group,
     identity::backup::{BackupObject, BackupRow, KIND_FULL},
     store::{
@@ -28,6 +31,7 @@ use super::{
         lost_seed_key, previous_seed_key, GROUP, GROUP_GRANTS, GROUP_MEMBER, GROUP_OWNERS,
         GROUP_PRESENCE,
     },
+    own_delete::own_deletion,
     Client, CONVERSATION,
 };
 use crate::{ConversationId, Error};
@@ -39,16 +43,27 @@ pub(super) const EPOCH_HELD: TableId = TableId(0x2A);
 /// The epoch-key records that one group holds while each waits.
 const EPOCH_HELD_MAX: usize = 8;
 /// The re-key items of `DEV-301` that did not apply yet, under the subject
-/// of the group: the time of arrival in seconds, the subject, then the
-/// item. The group
+/// of the group and the hash of the item: the time of arrival in seconds,
+/// the subject, then the item. The group
 /// can come later on the chunk path, and the roster epoch before the
 /// re-key on the sync channel.
-const REKEY_HELD: TableId = TableId(0x4E);
+pub(super) const REKEY_HELD: TableId = TableId(0x4E);
 /// A held re-key item that applies in no week applies never.
 const REKEY_HOLD_MAX: u64 = 7 * 86_400;
+/// The most held re-key items. `REKEY_RATE` gives a group 28 of them in
+/// `REKEY_HOLD_MAX`, thus the bound stops a fault alone.
+const REKEY_HELD_MAX: usize = 1_024;
+
+/// The key of a held re-key item: the subject and the hash of the item.
+fn rekey_held_key(subject: &[u8; 32], item: &[u8]) -> Vec<u8> {
+    [subject.as_slice(), &umbra_crypto::hash::sha3_256(&[item])].concat()
+}
+
 /// The synced records of a group that this device does not hold yet, by
-/// their order of arrival: the subject of the group, then the record
-/// (`DEV-299`).
+/// their order of arrival: the subject of the group, the order, the
+/// deadline or 0, whether the user wrote it, the source device, then the
+/// record (`DEV-299`). A row of an earlier build holds the record after the
+/// deadline.
 pub(super) const GROUP_RECORDS_HELD: TableId = TableId(0x2B);
 /// The most held records of groups. A group whose state never comes fills
 /// no store. The value is that of the pairwise path (`DEV-294`).
@@ -61,14 +76,58 @@ const GROUP_HELD_AGE: u64 = 30 * 86_400;
 /// app that ends before the upload sends it at its next run.
 const GROUP_STATE_DUE: TableId = TableId(0x2C);
 
+/// The states of groups that this device fetches, under the subject of the
+/// group: the time of arrival in seconds, the subject, then the descriptor.
+/// The publisher sends each one once, thus a row stays until the state came
+/// (`DEV-363`).
+const GROUP_STATE_IN: TableId = TableId(0x5D);
 /// The group states that wait for their fetch at one time.
 const STATE_IN_MAX: usize = 256;
+/// The wait after the first fetch of a group state that failed, in seconds.
+const STATE_IN_WAIT: u64 = 30;
+/// The times that the wait doubles, up to 32 minutes.
+const STATE_IN_WAIT_STEPS: u32 = 6;
+
+/// The fetch of one group state in this run.
+#[derive(Default)]
+pub(super) struct StateFetch {
+    /// The hash of the item that names the state.
+    item: [u8; 32],
+    is_running: bool,
+    /// The fetches that failed.
+    ends: u32,
+    /// The time of the next fetch, in seconds.
+    again_at: u64,
+}
+
+/// The parts of a row of [`GROUP_STATE_IN`].
+fn state_in_parts(plain: &[u8]) -> Option<(u64, [u8; 32], &[u8])> {
+    let at = u64::from_be_bytes(plain.get(..8)?.try_into().ok()?);
+    let subject = plain.get(8..40)?.try_into().ok()?;
+
+    Some((at, subject, plain.get(40..)?))
+}
 
 /// The tables whose rows of one group go with its state. The owner column
 /// of each row names the group. The queue jobs of a group that a creator
 /// asked for stay with the creator, since a linked device writes no group
 /// queue (`GRP-340`).
 const OWNED_BY_GROUP: [TableId; 4] = [GROUP_MEMBER, GROUP_PRESENCE, GROUP_OWNERS, GROUP_GRANTS];
+
+/// Reads the end of a held row: whether the user wrote the record, its
+/// source device, and the record. A record starts with its version, which
+/// is above 1, thus the first byte tells a row of an earlier build. Such a
+/// row names no source, and the user wrote each record of a group
+/// (`DEV-296`).
+fn held_record(tail: &[u8]) -> Option<(bool, Option<DeviceId>, &[u8])> {
+    match tail.split_first()? {
+        (flag @ (0 | 1), rest) => {
+            let (source, app) = rest.split_at_checked(16)?;
+            Some((*flag == 1, Some(source.try_into().ok()?), app))
+        }
+        _ => Some((true, None, tail)),
+    }
+}
 
 impl<B: Backend, E: SecureElement> Client<B, E> {
     /// Marks a group whose state goes to the other devices of the set, when
@@ -221,33 +280,149 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
     /// Takes the descriptor of the state of a group that the owner of the
     /// channels published. A device that holds the group takes nothing.
-    pub(super) fn on_group_state_item(
+    pub(super) fn on_group_state_item<R: CryptoRng + ?Sized>(
         &mut self,
         subject: [u8; 32],
         value: &[u8],
+        rng: &mut R,
     ) -> Result<(), Error> {
         if self.owns_channels()? {
             return Ok(());
         }
 
-        let descriptor = FileDescriptor::parse(value)?;
+        FileDescriptor::parse(value)?;
 
         // A later state of one group replaces the one that waits, and the
-        // list holds `STATE_IN_MAX` groups at most. The oldest one goes
-        // first, and the owner of the channels publishes it again.
-        let waiting = &mut self.groups.state_in;
-        waiting.retain(|(held, _)| *held != subject);
-        if waiting.len() >= STATE_IN_MAX {
-            waiting.pop_front();
-        }
-        waiting.push_back((subject, Box::new(descriptor)));
+        // table holds `STATE_IN_MAX` groups at most. The oldest one goes
+        // first.
+        let now = crate::clock::unix_now();
+        let store = &self.open_ref()?.store;
+        let row = store.row_id(GROUP_STATE_IN, &subject);
+        let is_full = store.get(GROUP_STATE_IN, &row)?.is_none()
+            && store.count(GROUP_STATE_IN, None)? >= STATE_IN_MAX;
+        let oldest = if is_full {
+            store
+                .list(GROUP_STATE_IN, None)?
+                .into_iter()
+                .min_by_key(|(_, plain)| state_in_parts(plain).map(|(at, _, _)| at))
+                .map(|(row, _)| row)
+        } else {
+            None
+        };
 
-        Ok(())
+        let held = [now.to_be_bytes().as_slice(), &subject, value].concat();
+        let open = self.open_mut()?;
+        let mut batch = open.store.begin();
+        if let Some(oldest) = oldest {
+            batch.delete(GROUP_STATE_IN, oldest);
+        }
+        batch.put(GROUP_STATE_IN, row, None, &Zeroizing::new(held), rng)?;
+
+        Ok(batch.commit()?)
     }
 
-    /// The next group state to fetch.
-    pub fn take_group_fetch(&mut self) -> Option<([u8; 32], Box<FileDescriptor>)> {
-        self.groups.state_in.pop_front()
+    /// The next group state to fetch at `now`: the subject of the group, the
+    /// hash of the item that names the state, and the descriptor. The item
+    /// stays in the store until [`Client::group_fetched`] took the state or
+    /// its object is gone (`DEV-363`).
+    pub fn take_group_fetch(
+        &mut self,
+        now: u64,
+    ) -> Option<([u8; 32], [u8; 32], Box<FileDescriptor>)> {
+        let held = self
+            .open_ref()
+            .ok()?
+            .store
+            .list(GROUP_STATE_IN, None)
+            .ok()?;
+        for (row, plain) in held {
+            let plain = Zeroizing::new(plain);
+            let parsed = state_in_parts(&plain).and_then(|(at, subject, value)| {
+                let is_young = now.saturating_sub(at) <= GROUP_HELD_AGE;
+                let descriptor = FileDescriptor::parse(value).ok()?;
+                is_young.then_some((subject, umbra_crypto::hash::sha3_256(&[value]), descriptor))
+            });
+            let Some((subject, item, descriptor)) = parsed else {
+                let _ = self.drop_group_item(row);
+                continue;
+            };
+
+            let fetch = self.groups.state_in.entry(subject).or_default();
+            if fetch.item != item {
+                *fetch = StateFetch {
+                    item,
+                    ..StateFetch::default()
+                };
+            }
+            if fetch.is_running || now < fetch.again_at {
+                continue;
+            }
+
+            fetch.is_running = true;
+            return Some((subject, item, Box::new(descriptor)));
+        }
+
+        None
+    }
+
+    /// Takes the state that the fetch of `item` brought. A fault of the
+    /// store keeps the item, and the fetch goes again. Any other fault is
+    /// one of the object, which no later fetch changes.
+    pub fn group_fetched<R: CryptoRng + ?Sized>(
+        &mut self,
+        subject: &[u8; 32],
+        item: &[u8; 32],
+        plain: &[u8],
+        now: u64,
+        rng: &mut R,
+    ) -> Result<ConversationId, Error> {
+        let taken = self.apply_group_state(subject, plain, rng);
+        let waits = matches!(
+            taken,
+            Err(Error::Storage | Error::Closed | Error::Locked | Error::Busy)
+        );
+        self.group_fetch_ended(subject, item, !waits, now);
+
+        taken
+    }
+
+    /// Ends the fetch of `item`. An item that is `done` leaves the store,
+    /// and another one goes again after a wait that doubles. An item that a
+    /// later one of its group replaced changes nothing.
+    pub fn group_fetch_ended(&mut self, subject: &[u8; 32], item: &[u8; 32], done: bool, now: u64) {
+        let Ok(open) = self.open_ref() else {
+            return;
+        };
+
+        let row = open.store.row_id(GROUP_STATE_IN, subject);
+        let held = open.store.get(GROUP_STATE_IN, &row).ok().flatten();
+        let is_same = held.map(Zeroizing::new).is_some_and(|plain| {
+            state_in_parts(&plain)
+                .is_some_and(|(_, _, value)| umbra_crypto::hash::sha3_256(&[value]) == *item)
+        });
+        if !is_same {
+            return;
+        }
+
+        if done && self.drop_group_item(row).is_ok() {
+            self.groups.state_in.remove(subject);
+            return;
+        }
+
+        let fetch = self.groups.state_in.entry(*subject).or_default();
+        let wait = STATE_IN_WAIT << fetch.ends.min(STATE_IN_WAIT_STEPS);
+        fetch.item = *item;
+        fetch.is_running = false;
+        fetch.ends = fetch.ends.saturating_add(1);
+        fetch.again_at = now.saturating_add(wait);
+    }
+
+    fn drop_group_item(&mut self, row: RowId) -> Result<(), Error> {
+        let open = self.open_mut()?;
+        let mut batch = open.store.begin();
+        batch.delete(GROUP_STATE_IN, row);
+
+        Ok(batch.commit()?)
     }
 
     /// Writes the state of a group that arrived (`DEV-299`). Each row must
@@ -356,6 +531,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         batch.commit()?;
         self.events.push_back(super::Event::Conversations);
         self.replay_group_records(subject, conversation, rng)?;
+        self.apply_held_items(subject, rng)?;
 
         // DEV-301: a re-key item that came before the group applies now.
         self.retry_rekey_items(crate::clock::unix_now().saturating_mul(1_000), rng)?;
@@ -420,7 +596,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     /// Keeps a synced record of a group that this device does not hold.
     pub(super) fn hold_group_record<R: CryptoRng + ?Sized>(
         &mut self,
-        subject: &[u8; 32],
+        origin: &Origin,
+        source: &DeviceId,
         app: &[u8],
         expires_in: u32,
         now: u64,
@@ -442,7 +619,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // One record holds one row, thus a record that comes again takes
         // no second place.
-        let digest = umbra_crypto::hash::sha3_256(&[subject.as_slice(), app]);
+        let digest = umbra_crypto::hash::sha3_256(&[origin.subject.as_slice(), app]);
         let row = open.store.row_id(GROUP_RECORDS_HELD, &digest);
 
         // DEV-244: a timed record waits with its deadline, thus the wait
@@ -454,9 +631,11 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         };
         let value = Zeroizing::new(
             [
-                subject.as_slice(),
+                origin.subject.as_slice(),
                 &order.to_be_bytes(),
                 &at.to_be_bytes(),
+                &[u8::from(origin.author == AUTHOR_USER)],
+                source,
                 app,
             ]
             .concat(),
@@ -523,7 +702,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         Ok(())
     }
 
-    /// Applies each held record of a group whose state arrived, in order.
+    /// Applies each held record of a group whose state arrived, in order. A
+    /// deletion for the devices of the user goes last, as in a batch
+    /// (`DEV-093`).
     fn replay_group_records<R: CryptoRng + ?Sized>(
         &mut self,
         subject: &[u8; 32],
@@ -531,6 +712,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         rng: &mut R,
     ) -> Result<(), Error> {
         let mut held: Vec<(u64, RowId, u64, Zeroizing<Vec<u8>>)> = Vec::new();
+        let mut deletions = Vec::new();
+        let mut deletion_rows = Vec::new();
         for (row, plain) in self.open_ref()?.store.list(GROUP_RECORDS_HELD, None)? {
             let plain = Zeroizing::new(plain);
             if plain.get(..32) != Some(subject.as_slice()) {
@@ -549,8 +732,17 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                     .and_then(|b| b.try_into().ok())
                     .ok_or(Error::Integrity)?,
             );
-            let app = Zeroizing::new(plain.get(48..).ok_or(Error::Integrity)?.to_vec());
-            held.push((order, row, at, app));
+            let (from_user, source, app) = plain
+                .get(48..)
+                .and_then(held_record)
+                .ok_or(Error::Integrity)?;
+            if let Some(deletion) = own_deletion(conversation, app, from_user, source) {
+                deletions.push(deletion);
+                deletion_rows.push(row);
+                continue;
+            }
+
+            held.push((order, row, at, Zeroizing::new(app.to_vec())));
         }
 
         held.sort_by_key(|(order, _, _, _)| *order);
@@ -566,10 +758,11 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             // the start of the next run.
             let expires_in = u32::try_from(at.saturating_sub(now_ms / 1_000)).unwrap_or(u32::MAX);
             if at == 0 || expires_in > 0 {
-                if let Err(Error::Storage | Error::Closed | Error::Locked | Error::Busy) =
-                    self.apply_synced_group(conversation, &app, expires_in, now_ms, rng)
-                {
-                    break;
+                let applied = self
+                    .apply_synced_group(conversation, &app, expires_in, now_ms, rng)
+                    .and_then(|()| self.drop_deleted_group_record(conversation, &app, now_ms));
+                if let Err(Error::Storage | Error::Closed | Error::Locked | Error::Busy) = applied {
+                    return Ok(());
                 }
             }
 
@@ -579,7 +772,18 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             batch.commit()?;
         }
 
-        Ok(())
+        if deletions.is_empty() {
+            return Ok(());
+        }
+
+        self.take_own_deletions(deletions, now_ms, rng)?;
+        let open = self.open_mut()?;
+        let mut batch = open.store.begin();
+        for row in deletion_rows {
+            batch.delete(GROUP_RECORDS_HELD, row);
+        }
+
+        Ok(batch.commit()?)
     }
 
     /// Publishes the new seed of a group and its re-key object to the other
@@ -681,7 +885,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
 impl<B: Backend, E: SecureElement> Client<B, E> {
     /// Holds a re-key item under the time of its first arrival, thus a
-    /// retry that holds it again moves no clock of `REKEY_HOLD_MAX`.
+    /// retry that holds it again moves no clock of `REKEY_HOLD_MAX`. Each
+    /// item has a row of its own: a second re-key extends the first one, and
+    /// neither applies without it.
     fn hold_rekey_item<R: CryptoRng + ?Sized>(
         &mut self,
         subject: [u8; 32],
@@ -690,7 +896,19 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         rng: &mut R,
     ) -> Result<(), Error> {
         let open = self.open_mut()?;
-        let row = open.store.row_id(REKEY_HELD, &subject);
+        let row = open
+            .store
+            .row_id(REKEY_HELD, &rekey_held_key(&subject, value));
+        if open
+            .store
+            .get(REKEY_HELD, &row)?
+            .map(Zeroizing::new)
+            .is_some()
+            || open.store.count(REKEY_HELD, None)? >= REKEY_HELD_MAX
+        {
+            return Ok(());
+        }
+
         let held = Zeroizing::new([since.to_be_bytes().as_slice(), &subject, value].concat());
         let mut batch = open.store.begin();
         batch.put(REKEY_HELD, row, None, &held, rng)?;
@@ -706,15 +924,56 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         now_ms: u64,
         rng: &mut R,
     ) -> Result<(), Error> {
-        let held = self.open_ref()?.store.list(REKEY_HELD, None)?;
+        let mut held: Vec<(RowId, Zeroizing<Vec<u8>>)> = self
+            .open_ref()?
+            .store
+            .list(REKEY_HELD, None)?
+            .into_iter()
+            .map(|(row, plain)| (row, Zeroizing::new(plain)))
+            .collect();
         if held.is_empty() {
             return Ok(());
         }
 
+        // The row starts with its time of arrival. An item that applies can
+        // free one that arrived in the same second and came first here.
+        held.sort_by(|(_, a), (_, b)| a.get(..8).cmp(&b.get(..8)));
+        let passes = held.len();
+        let mut done = Vec::new();
+        for _ in 0..passes {
+            let ended = self.try_rekey_items(&held, now_ms, rng)?;
+            held.retain(|(row, _)| !ended.contains(row));
+            let is_stuck = ended.is_empty() || held.is_empty();
+            done.extend(ended);
+            if is_stuck {
+                break;
+            }
+        }
+        if done.is_empty() {
+            return Ok(());
+        }
+
+        let open = self.open_mut()?;
+        let mut batch = open.store.begin();
+        for row in done {
+            batch.delete(REKEY_HELD, row);
+        }
+
+        Ok(batch.commit()?)
+    }
+
+    /// One pass over the held re-key items: the rows of each one that
+    /// applied or that waits no more.
+    fn try_rekey_items<R: CryptoRng + ?Sized>(
+        &mut self,
+        held: &[(RowId, Zeroizing<Vec<u8>>)],
+        now_ms: u64,
+        rng: &mut R,
+    ) -> Result<Vec<RowId>, Error> {
         let now = now_ms / 1_000;
         let mut done = Vec::new();
         for (row, plain) in held {
-            let plain = Zeroizing::new(plain);
+            let row = *row;
             let at = plain
                 .get(..8)
                 .and_then(|bytes| bytes.try_into().ok())
@@ -733,19 +992,18 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
             // An item that applied goes; one that waits again kept its row
             // and its time; a fault keeps the row for the next try, and it
-            // stops no other item.
-            if let Ok(false) = self.take_rekey_item(subject, item, now_ms, at, rng) {
-                done.push(row);
+            // stops no other item. An earlier build held an item under the
+            // subject alone, and the item now waits in a row of its own.
+            let store = &self.open_ref()?.store;
+            let own_row = store.row_id(REKEY_HELD, &rekey_held_key(&subject, item));
+            match self.take_rekey_item(subject, item, now_ms, at, rng) {
+                Ok(false) => done.push(row),
+                Ok(true) if row != own_row => done.push(row),
+                _ => {}
             }
         }
 
-        let open = self.open_mut()?;
-        let mut batch = open.store.begin();
-        for row in done {
-            batch.delete(REKEY_HELD, row);
-        }
-
-        Ok(batch.commit()?)
+        Ok(done)
     }
 
     /// Keeps an epoch-key record of the next epoch that did not install.

@@ -97,6 +97,9 @@ const PICTURE_SETTING: &[u8] = b"profile-picture";
 /// The newest `LogKeySet` that a signed rotation gave this device
 /// (`DIS-199`).
 const LOG_KEYSET_SETTING: &[u8] = b"log-keyset";
+/// The hash of the key set of the build under which this device took its
+/// key set and its heads of the log (`DIS-207`), under the settings.
+const LOG_START_SETTING: &[u8] = b"log-start";
 
 /// The longest name of a Profile (Part 4 §4.2.5).
 pub const PROFILE_NAME_MAX: usize = 32;
@@ -487,19 +490,51 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     }
 
     /// The key set of the log that this device holds: the stored set of a
-    /// signed rotation when its epoch is above the one of `pinned`, the
-    /// genesis set of the build, and else `pinned` (`DIS-066`, `DIS-199`).
-    pub fn log_keyset(&self, pinned: &[u8]) -> Result<Vec<u8>, Error> {
-        let epoch = |bytes: &[u8]| {
-            LogKeySet::parse(bytes)
-                .ok()
-                .map(|(set, _)| set.keyset_epoch)
+    /// signed rotation when its walk started from `pinned`, the set of the
+    /// build, and else `pinned` (`DIS-066`, `DIS-199`, `DIS-207`).
+    ///
+    /// The epoch of a stored set gives it no standing. Two leaked keys of an
+    /// older set sign a set of any later epoch and a head of any size. Thus
+    /// a build that ships another set drops the stored set and each head.
+    pub fn log_keyset<R: CryptoRng + ?Sized>(
+        &mut self,
+        pinned: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>, Error> {
+        let Ok(start) = LogKeySet::parse(pinned).and_then(|(set, _)| set.hash()) else {
+            return Ok(pinned.to_vec());
         };
 
-        Ok(match self.get_row(super::SETTINGS, LOG_KEYSET_SETTING)? {
-            Some(held) if epoch(&held) > epoch(pinned) => held.to_vec(),
-            _ => pinned.to_vec(),
-        })
+        let held_start = self.get_row(super::SETTINGS, LOG_START_SETTING)?;
+        if held_start
+            .as_ref()
+            .is_some_and(|held| held.as_slice() == start)
+        {
+            let held = self.get_row(super::SETTINGS, LOG_KEYSET_SETTING)?;
+            return Ok(held
+                .filter(|held| LogKeySet::parse(held).is_ok())
+                .map_or_else(|| pinned.to_vec(), |held| held.to_vec()));
+        }
+
+        // An earlier build kept no start. Its heads stay, since they hold
+        // the protection of `DIS-061`, and the walk starts again.
+        let open = self.open_mut()?;
+        let heads = match held_start {
+            Some(_) => open.store.row_ids(DIRECTORY_HEADS, None)?,
+            None => Vec::new(),
+        };
+        let start_row = open.store.row_id(super::SETTINGS, LOG_START_SETTING);
+        let keyset_row = open.store.row_id(super::SETTINGS, LOG_KEYSET_SETTING);
+
+        let mut batch = open.store.begin();
+        batch.put(super::SETTINGS, start_row, None, &start, rng)?;
+        batch.delete(super::SETTINGS, keyset_row);
+        for head in heads {
+            batch.delete(DIRECTORY_HEADS, head);
+        }
+        batch.commit()?;
+
+        Ok(pinned.to_vec())
     }
 
     /// Keeps a key set of the log that a signed rotation gave.
@@ -1139,6 +1174,42 @@ struct StoredRequest {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::client::devices::tests::{new_client, Rng};
+
+    #[test]
+    fn a_build_with_another_log_key_set_drops_the_kept_set_and_its_heads() {
+        let mut rng = Rng(61);
+        let mut client = new_client(&mut rng);
+        let keyset = |epoch: u64, seed: u8| {
+            let key = [seed; umbra_crypto::sign::VERIFYING_KEY_LEN];
+            let set = LogKeySet {
+                keyset_epoch: epoch,
+                keys: vec![&key[..]; 3],
+            };
+            let mut out = vec![0u8; umbra_core::discovery::head::KEYSET_LEN];
+            let used = set.encode(&mut out).unwrap();
+            out.truncate(used);
+            out
+        };
+        let (shipped, walked, later) = (keyset(1, 1), keyset(9, 2), keyset(2, 3));
+
+        // A device of an earlier build kept a set and a head, and no start.
+        client.keep_log_keyset(&walked, &mut rng).unwrap();
+        client.keep_head(5, &[7; 32], 100, 100, &mut rng).unwrap();
+        assert_eq!(client.log_keyset(&shipped, &mut rng).unwrap(), shipped);
+        assert_eq!(client.held_heads().unwrap().len(), 1);
+
+        // DIS-199: the set of a walk from the shipped set stays.
+        client.keep_log_keyset(&walked, &mut rng).unwrap();
+        assert_eq!(client.log_keyset(&shipped, &mut rng).unwrap(), walked);
+        assert_eq!(client.held_heads().unwrap().len(), 1);
+
+        // DIS-207: the next build ships another set, at a lower epoch than
+        // the kept one. The device takes it and starts with no head.
+        assert_eq!(client.log_keyset(&later, &mut rng).unwrap(), later);
+        assert!(client.newest_head().unwrap().is_none());
+        assert_eq!(client.log_keyset(&later, &mut rng).unwrap(), later);
+    }
 
     #[test]
     fn a_row_of_the_form_before_reads_with_no_write_that_waits() {

@@ -209,7 +209,7 @@ pub enum TransferUpdate {
         tag: u64,
     },
     /// A chunk relay failed its proof, and the report of its chain goes
-    /// in the next run of the queues (`ATT-119`).
+    /// in a run of the queues (`ATT-119`).
     Faults(Box<umbra_core::session::faults::LinkFaults>),
     /// Each relay of one chunk answered its `CDEL`: it erased the chunk, or
     /// it holds none under that credential (`ATT-161`). The caller keeps

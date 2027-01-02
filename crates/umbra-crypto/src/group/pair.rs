@@ -34,6 +34,10 @@ pub struct RecordTag<'a> {
     pub roster_epoch: u32,
     /// `SHA3-256(app)`, from [`app_hash`].
     pub app_hash: &'a [u8; 32],
+    /// `K_rec(e, t)`, under which the record opens. Without it a member
+    /// could seal the record of another member again under a rival epoch
+    /// secret (`GRP-447`).
+    pub record_key: &'a Secret<32>,
 }
 
 /// The fields that an epoch-key slot tag covers (`GRP-286`).
@@ -116,6 +120,7 @@ impl PairKey {
         mac.update(&fields.counter.to_be_bytes());
         mac.update(&fields.roster_epoch.to_be_bytes());
         mac.update(fields.app_hash);
+        mac.update(fields.record_key.expose());
         Self::truncate(mac)
     }
 
@@ -168,6 +173,7 @@ mod tests {
     use crate::group::MemberKeys;
 
     const GROUP: [u8; 32] = [0x67; 32];
+    static RECORD_KEY: Secret<32> = Secret::new([0x4B; 32]);
 
     fn pair() -> (PairKey, PairKey) {
         let a = MemberKeys::from_seed(&Secret::new([1; 32]));
@@ -187,6 +193,7 @@ mod tests {
             counter: 9,
             roster_epoch: 2,
             app_hash: hash,
+            record_key: &RECORD_KEY,
         }
     }
 
@@ -251,6 +258,12 @@ mod tests {
 
         let other = app_hash(b"ho");
         assert_ne!(ab.record_tag(&fields(&other)), base);
+
+        // GRP-447: the tag holds under the key that opens the record alone.
+        let rival = Secret::new([0x4C; 32]);
+        let mut f = fields(&hash);
+        f.record_key = &rival;
+        assert_ne!(ab.record_tag(&f), base);
 
         assert!(ab.verify_record_tag(&fields(&hash), &base[..11]).is_err());
         let mut bad = base;

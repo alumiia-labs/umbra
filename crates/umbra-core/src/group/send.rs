@@ -217,6 +217,7 @@ impl Sender {
                 counter,
                 roster_epoch,
                 app_hash: &hash,
+                record_key,
             }));
         }
 
@@ -306,6 +307,7 @@ impl Sender {
                     counter,
                     roster_epoch,
                     app_hash: &hash,
+                    record_key,
                 }),
             ));
         }

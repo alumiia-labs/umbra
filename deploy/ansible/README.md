@@ -405,10 +405,12 @@ The relay then learns of the refusal at its next start, and the intake
 takes no request of that key.
 
 The intake compares the AS number of a request with a table from
-`umbra_as_table_url`, which the signer server fetches each week. The
-country of that table is the country of the provider, thus check the
-country of the dossier yourself. The inbox holds 500 requests at most, and
-one address sends 6 requests in an hour at most.
+`umbra_as_table_url`, which the signer server fetches each week. A failed
+fetch calls `umbra-alert`. The country of that table is the country of the
+provider, thus check the country of the dossier yourself.
+
+The inbox holds 500 requests at most. One address sends 6 requests in an
+hour at most, and 4 relays of one address can wait at the same time.
 
 The signer writes the relay as an `outside_relay` line, thus it is never a
 relay of the own operator. The next root lists it as pending at class 0.

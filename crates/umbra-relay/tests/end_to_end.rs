@@ -1140,6 +1140,48 @@ fn the_client_links_of_one_address_hold_a_bounded_backlog_together() {
 }
 
 #[test]
+fn a_parked_session_leaves_the_backlog_of_its_address_until_its_resume() {
+    let (mut node, relay) = lone_relay(1);
+    let mut client = Direct::open(&mut node, 1, 100);
+    let _held = client.first_hop(&mut node, &relay, 1, 100).unwrap();
+    let mut sibling = Direct::open(&mut node, 2, 100);
+    let _sibling_held = sibling.first_hop(&mut node, &relay, 2, 100).unwrap();
+
+    node.set_source(1, [7; 16]);
+    node.set_source(2, [7; 16]);
+    node.set_backlog(Box::new(Crowded {
+        total: SOURCE_BACKLOG_MAX,
+        links: vec![(2, SOURCE_BACKLOG_MAX)],
+    }));
+
+    // NET-377: a paused link still writes its backlog, thus it counts until
+    // its connection closes.
+    let mut buffer = vec![0u8; 64];
+    let used = sibling.link.pause(&mut buffer).unwrap();
+    node.on_capsule(2, &buffer[..used], 101, &mut Rng(2));
+    assert!(client.first_hop(&mut node, &relay, 3, 101).is_none());
+
+    // A cell reads no parked session of its address. Before this, it read
+    // each one, and one address can park thousands of them.
+    node.link_closed(2, 102);
+    assert_eq!(node.sessions_parked(), 1);
+    assert!(client.first_hop(&mut node, &relay, 4, 102).is_some());
+
+    // The link counts again from the resume on.
+    sibling.link.connection_lost(102);
+    let used = sibling.link.resume(103, &mut buffer).unwrap();
+    let outputs = node.on_capsule(5, &buffer[..used], 103, &mut Rng(5));
+    assert!(matches!(
+        outputs[..],
+        [Output::Adopt {
+            link: 5,
+            as_link: 2
+        }]
+    ));
+    assert!(client.first_hop(&mut node, &relay, 6, 103).is_none());
+}
+
+#[test]
 fn a_link_with_no_session_and_an_idle_client_link_give_their_place_back() {
     let (mut node, relay) = lone_relay(1);
     // NET-335: a connection that upgraded and sent no `Open`.

@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 8: Notifications and Mobile Delivery
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -1122,6 +1122,16 @@ of an `NPUSH`, and the client opens it with the wake table of `NTF-135`.
   seals the wake table, write it again after each change of a binding, and
   delete it when the mode leaves Direct mode and Periodic mode, and at a
   local wipe.
+- **[NTF-156]** A restart of the device and an update of the application end
+  the process of the client, and with it the service and the watch. A client
+  in Direct mode that holds a watch table MUST start the service and the
+  watch again after each of the two, with no act of the user. It MUST do so
+  only when the platform permits it to read the table, which on Android is
+  after the first unlock of the device. A client whose alerts the user turned
+  off in the platform MAY start no watch, because the watch can show nothing.
+  When the platform refuses the start, the client MUST tell the user as
+  `NTF-120` states for a client with no watch. It MUST then start the watch
+  at the next view on the screen.
 
 > *Cause.* Without the watch, a locked client in Direct mode shows nothing
 > until the unlock, and the user must keep UMBRA unlocked to learn of a
@@ -1135,12 +1145,37 @@ of an `NPUSH`, and the client opens it with the wake table of `NTF-135`.
 > push. Before `NTF-146`, a record that arrived while no watch of its queue
 > lived showed no alert until the unlock: the watch circuit rebuilds after
 > each fault of its link, and the watch starts some seconds after the
-> lock.
+> lock. Before `NTF-156`, a device that restarted in the night showed no
+> alert until the user opened the application, and no notice said so. Android
+> permits a `specialUse` service to start from `BOOT_COMPLETED` and from
+> `MY_PACKAGE_REPLACED`. Android 15 refuses that start to `dataSync` and to
+> five other types.
 
-> *Residual.* The watch carries no cover traffic of Part 3 §3.6, thus the
-> ingress relay sees the time of each wake at the address of the device. It does
-> not learn the account or the queue. A queue relay learns that a queue is
-> watched, and one circuit of a watch shows it at most `MAX_QUEUES_PER_SESSION`
+> *The cover of a watch, and its data cost.* The client of a watch makes no
+> cover cell. The queue relay paces the circuit of a watch as each other
+> circuit that ends at it (Part 3 `NET-035`, `NET-291`). Thus an `NWAKE` takes
+> one tick, and each tick with no `NWAKE` sends a `B0` cover cell. The ingress
+> relay cannot tell the two cells apart.
+>
+> That cover costs data. A tick comes each `PACING_MEAN` of 1 s, and a `B0`
+> cell costs 560 bytes (Part 3 §3.12). The table is a calculation from the
+> constants for one circuit, and not a measurement. It counts no handshake and
+> no circuit build.
+>
+> | Mode | Ticks each day | Bytes each day | 30 days |
+> | --- | --- | --- | --- |
+> | Direct mode, a watch that runs the full day | 86 400 | 48 384 000 | 1.45 GB |
+> | Periodic mode, 48 watches of `PERIODIC_WATCH_MAX` | 720 | 403 200 | 12.1 MB |
+>
+> A client has one such circuit or more at each of its queue relays, and the
+> cost grows with that count. In Direct mode a circuit that the run of an
+> unlocked client holds costs the same for each second. U4 of Part 2 §2.4
+> binds Instant mode, thus no target bounds this cost.
+
+> *Residual.* The ingress relay sees that a watch runs at the address of the
+> device, its start, its end, and the count of its circuits. It does not learn
+> the time of a wake, the account, or the queue. A queue relay learns that a
+> queue is watched, and one circuit of a watch shows it at most `MAX_QUEUES_PER_SESSION`
 > notifier identifiers, which is the bound of a transport session. A
 > rendezvous queue is public, thus its watch shares no circuit, and in Direct
 > mode it starts at a delay of its own. The ingress relay sees one more link
@@ -1365,9 +1400,10 @@ documentation that the user reads:
 >
 > In Direct mode, in Private mode, and in Off mode UMBRA holds no push
 > token, and Google learns from the push path no time and no count. In
-> Direct mode a locked UMBRA shows that a message waits, and the first relay
-> of its connection sees the time of each such alert. In Private mode a
-> locked UMBRA receives nothing until you unlock it.
+> Direct mode a locked UMBRA shows that a message waits. The first relay of
+> its connection sees that the connection is open, and it does not see the
+> time of such an alert. In Private mode a locked UMBRA receives nothing until
+> you unlock it.
 >
 > In Periodic mode Google learns that a given Google account has UMBRA
 > installed, and it sees one wake in each 30 minutes. The wake times do not

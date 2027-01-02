@@ -3,6 +3,12 @@
 # join request into an inbox. nginx of the signer role carries it. It runs
 # under a user of its own, and it reads no file of the signer.
 
+- name: The program that fetches the AS table is there
+  ansible.builtin.apt:
+    name: curl
+    state: present
+    lock_timeout: "{{ umbra_apt_lock_timeout }}"
+
 - name: The user of the intake is there
   ansible.builtin.user:
     name: umbra-intake
@@ -80,6 +86,22 @@
   # A failed download leaves the intake with no table, and the timer tries
   # again.
   failed_when: false
+
+- name: The file of the AS table
+  ansible.builtin.stat:
+    path: /var/lib/umbra-intake/table/ip2asn-v4.tsv
+  register: umbra_as_table
+
+# Without the table, a new relay does not start until its operator sets the
+# AS number and the country by hand.
+- name: The operator learns of a missing AS table
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the intake has no AS table. Each new relay needs UMBRA_ASN and
+      UMBRA_COUNTRY until it has one. See: journalctl -u umbra-as-table
+  when:
+    - umbra_as_table_url | length > 0
+    - not umbra_as_table.stat.exists
 
 # The owner admitted these relays, thus their requests wait no more. The
 # relay_id is the 32 bytes after the version byte of a descriptor.

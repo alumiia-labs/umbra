@@ -70,6 +70,8 @@ Each scenario continues from the state of the one before it.
 | verify | Each side starts, and the two devices show one short code. |
 | search | The search finds a message, and it finds none for an unknown word. |
 | lock | A wrong passphrase opens nothing. The right one shows the history. |
+| screen block | The window refuses a screenshot until the user turns the block off. A view of a secret refuses it always. |
+| draft | A draft stays when the process ends with its chat on the screen. |
 | passphrase | After a change, the new passphrase alone opens the store. |
 | offline | A message to a stopped app arrives after its start. |
 | group | An offer, a join, and a let-in make a group of two. |
@@ -81,11 +83,14 @@ Each scenario continues from the state of the one before it.
 | device removal | A removed device leaves the list, locks one time, and can send no more. |
 | removal while closed | A device that was closed at its removal can send no more after its start. |
 | restore | An erased device takes its identity again from the recovery code. |
+| watch after update | In Direct mode, the watch of a locked client runs again after an update of the app. |
 
-A full run takes about 20 minutes. The third emulator is a third user first. The `link` scenario
+A full run takes about 40 minutes. The third emulator is a third user first. The `link` scenario
 clears it, and it then joins the device set of the first user.
 
 `--only=contact,group` runs a part of the list. A scenario with three
 emulators does not run with two.
 
-A failure writes one screenshot for each emulator into this directory.
+A failure writes one screenshot for each emulator into this directory. The
+screen block makes that picture black. Thus the script also prints the test
+names and the texts of each window.

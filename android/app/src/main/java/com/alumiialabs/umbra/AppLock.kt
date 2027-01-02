@@ -148,6 +148,8 @@ fun ChangePassphraseScreen(onBack: () -> Unit) {
     val confirm = rememberPlatformField()
     var fault by remember { mutableStateOf<String?>(null) }
     var isWorking by remember { mutableStateOf(false) }
+    // Each field can show its characters.
+    KeepSecure()
 
     Column(Modifier.fillMaxSize()) {
         BackBar(stringResource(R.string.common_change_passphrase), onBack = onBack)

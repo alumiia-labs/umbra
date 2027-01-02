@@ -98,7 +98,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             }
 
             match action.action {
-                MOD_HIDE => {
+                MOD_HIDE if held.is_none() => {
                     self.put_moderation(conversation, message, MOD_HIDE, actor_role, rng)?;
                     note.hidden = note.hidden.saturating_add(1);
                 }
@@ -126,8 +126,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             });
         }
 
-        // An epoch that changed nothing leaves no note. A moderator then
-        // fills no view and no table with epochs that name no held message.
+        // An epoch that changed nothing leaves no note, thus a repeated act
+        // fills no view. An act on a message that did not arrive yet counts:
+        // its mark waits for that message.
         if note.hidden == 0 && note.removed == 0 && note.shown == 0 {
             return Ok(());
         }
@@ -258,7 +259,12 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             batch.delete(table, message.0);
         }
 
-        Ok(batch.commit()?)
+        batch.commit()?;
+
+        // IMP-178: the index lets the text go with the message.
+        self.search.forget(&[message]);
+
+        Ok(())
     }
 
     /// Gives a message that arrived after its removal the placeholder at

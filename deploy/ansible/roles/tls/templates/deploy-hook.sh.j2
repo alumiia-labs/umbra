@@ -4,7 +4,11 @@
 # group umbra-tls holds each service user.
 set -eu
 
-lineage="${RENEWED_LINEAGE:-/etc/letsencrypt/live/{{ umbra_fqdn }}}"
+# Certbot also renews the certificate of an earlier name of this server.
+live="/etc/letsencrypt/live/{{ umbra_fqdn }}"
+lineage="${RENEWED_LINEAGE:-$live}"
+[ "$lineage" = "$live" ] || exit 0
+
 install -o root -g umbra-tls -m 0644 "$lineage/fullchain.pem" /etc/umbra/tls/cert.pem
 install -o root -g umbra-tls -m 0640 "$lineage/privkey.pem" /etc/umbra/tls/key.pem
 

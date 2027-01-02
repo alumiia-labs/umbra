@@ -1,9 +1,9 @@
 {
   "content_record": {
-    "ciphertext": "0033dc82460a78aa3ce39a69b14a8e9bba37ec85dc3180b85c63034523b626e62c185eef2c625c112824c06b48a8f0",
+    "ciphertext": "0033dc82460a78aa3ce39a6965fc93f5eb3186a8849b4fa99c8d74285549185f846658072c625c112824c06b48a8f0",
     "nonce": "0a0a0a0a0a0a0a0a0a0a0a0a",
-    "plaintext": "00000000000000000000000060d8630a6fe24ca6f7f36045469a3e6bcc570499f14fa63768656c6c6f2067726f7570",
-    "tag": "a478d0c1049cda4bc65b96c4ec8fa5d4"
+    "plaintext": "000000000000000000000000b46e7e643ee4268baf59af5486744906baa83a205931a0df68656c6c6f2067726f7570",
+    "tag": "04b431acff86362c6825b7b43ac924d0"
   },
   "epoch": {
     "e": 1,
@@ -65,8 +65,8 @@
     "counter": 1,
     "dense_tags": [
       "000000000000000000000000",
-      "60d8630a6fe24ca6f7f36045",
-      "469a3e6bcc570499f14fa637"
+      "b46e7e643ee4268baf59af54",
+      "86744906baa83a205931a0df"
     ],
     "epoch": 1,
     "roster_epoch": 1,

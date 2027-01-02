@@ -141,15 +141,36 @@ impl AckCursor {
         true
     }
 
-    /// Starts the hole timer again at `from` when it began before it: a
-    /// clock movement at `from` interrupted it, and the point then crosses
-    /// no hole on that duration (Part 1 `SCP-019`, `SCP-021`).
-    pub fn restart_hole(&mut self, from: u64) {
+    /// Starts each duration again at `now`, after a clock movement: the age
+    /// of each record and the hole timer. The point then crosses no hole on
+    /// an interrupted duration (Part 1 `SCP-019`, `SCP-021`). The result
+    /// says whether the stored form changed.
+    ///
+    /// The movement can go back. A time that stayed above `now` would hold
+    /// each `ACK` until the clock reaches it again.
+    pub fn clock_moved(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for arrived in self.received.values_mut() {
+            changed |= *arrived != now;
+            *arrived = now;
+        }
+
         // A hole behind a contiguous record holds no start of its own yet,
         // thus the floor takes the movement too.
-        if self.hole().is_some() {
-            self.hole_since = Some(self.hole_since.map_or(from, |since| since.max(from)));
+        let floor = self.hole().map(|_| now);
+        changed |= self.hole_since != floor;
+        self.hole_since = floor;
+        changed
+    }
+
+    /// Moves each time that is later than `now` back to `now`. The clock can
+    /// move back while the process is off, and no clock check sees that
+    /// movement. Each interrupted duration then starts again (`SCP-019`).
+    pub fn settle_clock(&mut self, now: u64) {
+        for arrived in self.received.values_mut() {
+            *arrived = (*arrived).min(now);
         }
+        self.hole_since = self.hole_since.map(|since| since.min(now));
     }
 
     /// The lowest sequence the recipient did not receive above the cursor,
@@ -299,7 +320,8 @@ mod tests {
         // the point crosses no hole on the interrupted duration.
         let mut moved = AckCursor::new(10);
         moved.receive(12, 1_000);
-        moved.restart_hole(1_000 + ACK_HOLE_TIMEOUT);
+        assert!(moved.clock_moved(1_000 + ACK_HOLE_TIMEOUT));
+        assert!(!moved.clock_moved(1_000 + ACK_HOLE_TIMEOUT));
         assert_eq!(moved.ack_point(1_000 + ACK_HOLE_TIMEOUT), None);
         assert_eq!(moved.ack_point(1_000 + 2 * ACK_HOLE_TIMEOUT - 1), None);
         assert!(
@@ -323,6 +345,33 @@ mod tests {
         assert!(!c.receive(11, 2_000));
         assert!(AckCursor::drains(61));
         assert!(!AckCursor::drains(60));
+    }
+
+    #[test]
+    fn a_clock_that_moves_back_holds_no_ack() {
+        let ahead = 1_000_000_000;
+        let mut c = AckCursor::new(0);
+        c.receive(1, ahead);
+        c.receive(3, ahead);
+        assert_eq!(c.ack_point(500), None);
+
+        // SCP-019: each duration starts again at the corrected time.
+        assert!(c.clock_moved(500));
+        assert_eq!(c.ack_point(500 + RECEIPT_MIN_DELAY - 1), None);
+        let p = c.ack_point(500 + RECEIPT_MIN_DELAY).unwrap();
+        assert_eq!((p.seq, p.crosses_hole), (1, false));
+        c.acknowledged(p);
+
+        assert_eq!(c.ack_point(500 + ACK_HOLE_TIMEOUT - 1), None);
+        let p = c.ack_point(500 + ACK_HOLE_TIMEOUT).unwrap();
+        assert_eq!((p.seq, p.crosses_hole), (3, true));
+
+        // A movement while the process was off has no clock check.
+        let mut c = AckCursor::new(0);
+        c.receive(1, ahead);
+        c.settle_clock(500);
+        c.settle_clock(600);
+        assert_eq!(c.ack_point(500 + RECEIPT_MIN_DELAY).unwrap().seq, 1);
     }
 
     #[test]

@@ -14,21 +14,24 @@ the rim, thus `currentColor` colors all of it.
 
 The wordmark is UMBRA in Jost (SIL Open Font License 1.1) at weight 500,
 turned into outlines, thus no output file needs the font. The script fetches
-the font once into target/, pinned by commit and by SHA-256.
+the font once into target/, pinned by commit and by SHA-256. Each letter is
+one outline with no overlap, thus each fill rule shows it the same.
 
 Usage: python scripts/logo.py [--check]
   --check   exit 1 when a generated file differs from the file on disk.
 
-Needs fontTools (pip install fonttools).
+Needs fontTools and skia-pathops (pip install fonttools skia-pathops).
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import sys
 import urllib.request
 from pathlib import Path
 
+import pathops
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
@@ -58,6 +61,9 @@ SMALL = dict(gap=6.0, sun_shift=(8.5, -8.5), sun_r=40.0)
 
 # The wordmark.
 WORD, WORD_WEIGHT, WORD_TRACKING = "UMBRA", 500, 0.22  # tracking in em
+
+# The clear space on each side of a logo and of the wordmark, in cap heights.
+CLEAR = 0.25
 
 
 def num(v):
@@ -90,8 +96,8 @@ class Mark:
         d = math.hypot(x2 - x1, y2 - y1)
         return (x2 + self.sr * (x2 - x1) / d, y2 + self.sr * (y2 - y1) / d)
 
-    def outline(self, n=720):
-        """Points on the edge of the mark, for its box and its reach."""
+    def bubble_edge(self, n=720):
+        """Points on the edge of the bubble, as a closed shape."""
         (bx, by), r, k = self.b, self.r, CORNER_R
         pts = []
 
@@ -107,7 +113,11 @@ class Mark:
             a = math.radians(90 + 90 * i / (n // 4))
             pts.append((cx + k * math.cos(a), cy + k * math.sin(a)))
 
-        # The outer edge of the rim.
+        return pts
+
+    def rim_edge(self, n=720):
+        """Points on the outer edge of the rim, from one horn to the other."""
+        pts = []
         h1, h2 = self.horns()
         a1 = math.atan2(h1[1] - self.s[1], h1[0] - self.s[0])
         a2 = math.atan2(h2[1] - self.s[1], h2[0] - self.s[0])
@@ -120,6 +130,44 @@ class Mark:
             pts.append((self.s[0] + self.sr * math.cos(a), self.s[1] + self.sr * math.sin(a)))
 
         return pts
+
+    def outline(self, n=720):
+        """Points on the edge of the mark, for its box and its reach."""
+        return self.bubble_edge(n) + self.rim_edge(n)
+
+    def centroid(self, n=720):
+        """The center of the area of the mark.
+
+        The bubble is heavy and the rim is light, thus the eye puts the
+        middle of the mark here and not on the center of the box.
+        """
+        # The rim as a closed shape: the outer edge, then back along the gap
+        # circle on the side of the sun.
+        rim = self.rim_edge(n)
+        (bx, by), (sx, sy) = self.b, self.s
+        a0 = math.atan2(rim[-1][1] - by, rim[-1][0] - bx)
+        a1 = math.atan2(rim[0][1] - by, rim[0][0] - bx)
+        turn = (a1 - a0) % (2 * math.pi)
+        if (math.atan2(sy - by, sx - bx) - a0) % (2 * math.pi) > turn:
+            turn -= 2 * math.pi
+        for i in range(1, n):
+            a = a0 + turn * i / n
+            rim.append((bx + self.gr * math.cos(a), by + self.gr * math.sin(a)))
+
+        area, mx, my = 0.0, 0.0, 0.0
+        for shape in (self.bubble_edge(n), rim):
+            a, x, y = 0.0, 0.0, 0.0
+            for p, q in zip(shape, shape[1:] + shape[:1]):
+                w = p[0] * q[1] - q[0] * p[1]
+                a += w
+                x += (p[0] + q[0]) * w
+                y += (p[1] + q[1]) * w
+            # The sign of `a` is the direction of the shape. It cancels here.
+            area += abs(a) / 2
+            mx += x / (3 * a) * abs(a) / 2
+            my += y / (3 * a) * abs(a) / 2
+
+        return mx / area, my / area
 
     def box(self):
         pts = self.outline()
@@ -161,14 +209,19 @@ class Mark:
                f"A{GR} {GR} 0 0 {1 - sweep} {P(h1)}Z")
         return bubble + rim
 
-    def placed(self, size, extent):
-        """The path with the box centered in `size` and its larger side `extent` long."""
+    def placed(self, size, extent, at=None):
+        """The path in a `size` square, with the larger side of its box `extent` long.
+
+        The point `at` of the mark sits on the center of the square. Without
+        `at`, that point is the center of the box.
+        """
         x0, y0, x1, y1 = self.box()
         s = extent / max(x1 - x0, y1 - y0)
-        c = self.center()
+        c = at or self.center()
         return self.path((size / 2 - s * c[0], size / 2 - s * c[1]), s)
 
 
+@functools.cache
 def font():
     if not FONT_CACHE.exists():
         FONT_CACHE.parent.mkdir(parents=True, exist_ok=True)
@@ -182,12 +235,13 @@ def font():
     return instantiateVariableFont(TTFont(FONT_CACHE), {"wght": WORD_WEIGHT})
 
 
-def wordmark(cap):
+def wordmark(cap, left=0.0):
     """The outlines of WORD with cap height `cap`, its baseline at y = cap.
 
-    Returns the path, the left and right ink edges, and the top and bottom
-    ink edges. The points of the M and the round of the U pass the cap
-    height and the baseline a little.
+    The origin of the first letter is at x = `left`. Returns the path, the
+    left and right ink edges, and the top and bottom ink edges. The points
+    of the M and the round of the U pass the cap height and the baseline a
+    little.
     """
     tt = font()
     glyphs, cmap = tt.getGlyphSet(), tt.getBestCmap()
@@ -203,16 +257,29 @@ def wordmark(cap):
         g.draw(bounds)
         inks.append((x + bounds.bounds[0], x + bounds.bounds[2]))
         low, high = min(low, bounds.bounds[1]), max(high, bounds.bounds[3])
-        g.draw(TransformPen(pen, (k, 0, 0, -k, x * k, cap)))
+
+        # The font builds the R and the A from parts that overlap. A
+        # renderer with the even-odd fill rule cuts each overlap out.
+        outline = pathops.Path()
+        g.draw(TransformPen(outline.getPen(glyphSet=glyphs), (k, 0, 0, -k, x * k + left, cap)))
+        outline.simplify(fix_winding=True, keep_starting_points=True)
+        outline.draw(pen)
+
         x += g.width + (WORD_TRACKING * em if i < len(names) - 1 else 0)
 
-    return pen.getCommands(), inks[0][0] * k, inks[-1][1] * k, cap - high * k, cap - low * k
+    return (pen.getCommands(), left + inks[0][0] * k, left + inks[-1][1] * k,
+            cap - high * k, cap - low * k)
 
 
 def svg(view_box, body, css=None):
     style = f"<style>{css}</style>" if css else ""
+
+    # A program that reads no viewBox takes its size from these two.
+    width, height = view_box.split()[2:]
+
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view_box}" '
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+            f'viewBox="{view_box}" '
             f'role="img" aria-label="UMBRA"><title>UMBRA</title>{style}{body}</svg>\n')
 
 
@@ -365,39 +432,45 @@ def outputs():
 
     # The lockup. The mark is 1.5 cap heights tall, the center of its box
     # sits on the middle of the caps, and 0.6 cap heights separate it from
-    # the U.
+    # the U. The small logo has the small mark, for a height of 32 px and less.
     cap = 30.0
+    pad = CLEAR * cap
     wd, wl, wr, wt, wb = wordmark(cap)
-    x0, y0, x1, y1 = mark.box()
-    s = 1.5 * cap / (y1 - y0)
-    mh, mw = s * (y1 - y0), s * (x1 - x0)
-    top = cap / 2 - mh / 2
-    m = mark.path((-s * x0, top - s * y0), s)
-    tx = mw + 0.6 * cap - wl
-    vb = f"0 {num(top)} {num(tx + wr)} {num(mh)}"
-    move = f'transform="translate({num(tx)} 0)"'
 
-    def lockup(mark_fill, word_fill):
-        return (f'<path fill="{mark_fill}" d="{m}"/>'
-                f'<path fill="{word_fill}" {move} d="{wd}"/>')
+    for stem, shape in [("umbra-logo", mark), ("umbra-logo-small", Mark(**SMALL))]:
+        x0, y0, x1, y1 = shape.box()
+        s = 1.5 * cap / (y1 - y0)
+        mh, mw = s * (y1 - y0), s * (x1 - x0)
+        top = cap / 2 - mh / 2
+        m = shape.path((-s * x0, top - s * y0), s)
 
-    files["brand/umbra-logo.svg"] = svg(vb, lockup("currentColor", "currentColor"))
-    files["brand/umbra-logo-light.svg"] = svg(vb, lockup(GREEN, INK))
-    files["brand/umbra-logo-dark.svg"] = svg(vb, lockup(MINT, SOFT))
-    files["brand/umbra-logo-auto.svg"] = svg(
-        vb, f'<path class="mark" d="{m}"/><path class="word" {move} d="{wd}"/>',
-        auto_css((GREEN, MINT), (INK, SOFT)))
+        # The offset is in the points of the word. Some tools read no transform.
+        word, _, right, _, _ = wordmark(cap, mw + 0.6 * cap - wl)
+        vb = f"{num(-pad)} {num(top - pad)} {num(right + 2 * pad)} {num(mh + 2 * pad)}"
 
-    # The box of the wordmark holds each point of its ink.
+        def lockup(mark_fill, word_fill):
+            return f'<path fill="{mark_fill}" d="{m}"/><path fill="{word_fill}" d="{word}"/>'
+
+        files[f"brand/{stem}.svg"] = svg(vb, lockup("currentColor", "currentColor"))
+        files[f"brand/{stem}-light.svg"] = svg(vb, lockup(GREEN, INK))
+        files[f"brand/{stem}-dark.svg"] = svg(vb, lockup(MINT, SOFT))
+        files[f"brand/{stem}-auto.svg"] = svg(
+            vb, f'<path class="mark" d="{m}"/><path class="word" d="{word}"/>',
+            auto_css((GREEN, MINT), (INK, SOFT)))
+
+    # The box of the wordmark holds each point of its ink, and the clear space.
     files["brand/umbra-wordmark.svg"] = svg(
-        f"{num(wl)} {num(wt)} {num(wr - wl)} {num(wb - wt)}", f'<path fill="currentColor" d="{wd}"/>')
+        f"{num(wl - pad)} {num(wt - pad)} {num(wr - wl + 2 * pad)} {num(wb - wt + 2 * pad)}",
+        f'<path fill="currentColor" d="{wd}"/>')
 
-    # The app icon on the 108-unit canvas of an Android adaptive icon. No
-    # point of the mark lies farther than 31 units from the center, inside
-    # the 33-unit safe zone, thus no launcher mask cuts it.
+    # The app icon on the 108-unit canvas of an Android adaptive icon. The
+    # center of the area of the mark sits on the center of the tile, thus
+    # the mark looks centered. No point of the mark lies farther than 31
+    # units from the center, inside the 33-unit safe zone, thus no launcher
+    # mask cuts it.
     x0, y0, x1, y1 = mark.box()
     extent = 31 / mark.reach() * max(x1 - x0, y1 - y0)
-    icon = mark.placed(108, extent)
+    icon = mark.placed(108, extent, at=mark.centroid())
     for name, bg, fg, rx in [("umbra-app-icon.svg", GREEN, SURFACE, 0),
                              ("umbra-app-icon-rounded.svg", GREEN, SURFACE, 24),
                              ("umbra-app-icon-dark.svg", CHARCOAL, MINT, 24)]:

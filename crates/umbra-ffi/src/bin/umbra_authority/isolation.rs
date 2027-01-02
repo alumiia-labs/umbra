@@ -236,12 +236,18 @@ pub fn record(settings: &Settings, chain: &[[u8; 32]; 3], verdict: &Verdict, epo
     };
 
     println!("verdict {line}");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    // One write for the whole line: the signer stops at a line that does not
+    // parse, and it must find no part of one before the next line.
+    let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&settings.verdicts)
-    {
-        let _ = writeln!(file, "{line}");
+        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+    if let Err(fault) = written {
+        eprintln!(
+            "{}: the verdict is not written: {fault}",
+            settings.verdicts.display()
+        );
     }
 }
 

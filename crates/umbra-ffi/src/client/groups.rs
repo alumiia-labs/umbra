@@ -18,7 +18,8 @@ use umbra_core::{
         receive::Outcome,
         roster::Applied,
         state::{ChunkedEpoch, EpochCarrier, Group, WantedChunk},
-        GROUP_REPLICAS, GROUP_SILENT_EVICT, ROSTER_RATE_LIMIT,
+        GROUP_REPLICAS, GROUP_ROSTER_WAIT, GROUP_SILENT_EVICT, GROUP_SLOT, GROUP_SLOT_SKEW,
+        GROUP_SLOT_WINDOW, ROSTER_RATE_LIMIT,
     },
     store::{
         engine::Backend,
@@ -39,7 +40,9 @@ use umbra_wire::{
 };
 use zeroize::Zeroizing;
 
-use super::{secret_of, stored_message, Client, MESSAGE_PREFIX, OUTBOX};
+use super::{
+    secret_of, snapshot_recovery::SnapshotAsker, stored_message, Client, MESSAGE_PREFIX, OUTBOX,
+};
 use crate::{ConversationId, Delivery, Error, Event, MsgRef};
 
 /// The state byte of a group row: open.
@@ -246,6 +249,17 @@ pub(super) const GROUP_NOTIFY: TableId = TableId(0x1C);
 /// (Part 11 §11.11), under the row of the message. The mention list itself
 /// stays in the record, and no view shows it (`GRP-141`).
 pub(super) const MENTIONED: TableId = TableId(0x38);
+/// The mark of each message of a group that this device stored, under the
+/// row of the message and the index of its sender: the conversation and the
+/// time in seconds. The mark stays after the message leaves, thus the copy
+/// of the other replica does not bring it back (`GRP-445`).
+pub(super) const GROUP_TAKEN: TableId = TableId(0x5C);
+/// The most marks of one group. A full group loses the oldest quarter.
+const GROUP_TAKEN_MAX: usize = 16_384;
+/// The life of a mark, in seconds. No copy of a record opens after the slot
+/// window, the skew, one partial slot, and the wait for a roster.
+const GROUP_TAKEN_TTL: u64 =
+    (GROUP_SLOT_WINDOW as u64 + GROUP_SLOT_SKEW as u64 + 1) * GROUP_SLOT + GROUP_ROSTER_WAIT;
 /// Each record of this device that no replica accepted yet, as it was
 /// sealed, with its credentials, its message, and its place in the order
 /// of the posts. The next session sends the same bytes (`GRP-392`). A
@@ -726,9 +740,10 @@ pub(super) struct GroupQueues {
     /// The instant at which this admin may draw new owner credentials for
     /// each group that owes them, after the backoff of `GRP-358`.
     pub owner_backoff: BTreeMap<ConversationId, u64>,
-    /// The epoch requests of this device for each group, and the time of
-    /// the last one (`GRP-295`).
-    pub key_requests: BTreeMap<ConversationId, (KeyRequestRate, Option<u64>)>,
+    /// The epoch requests of this device for each group, the time of the
+    /// last one (`GRP-295`), and the count of them, which picks the epoch
+    /// that the next one names (`GRP-449`).
+    pub key_requests: BTreeMap<ConversationId, (KeyRequestRate, Option<u64>, usize)>,
     /// The time of each pairwise request that this device carried to the
     /// group queue of each group (`GRP-437`).
     pub key_carries: BTreeMap<ConversationId, Vec<u64>>,
@@ -744,6 +759,9 @@ pub(super) struct GroupQueues {
     /// a rate of that member would let one poster spend the answers of
     /// each member.
     pub key_answers_rate: BTreeMap<(ConversationId, Option<u16>), KeyRequestRate>,
+    /// The snapshot requests that this admin took from each asker of a
+    /// group (`GRP-451`).
+    pub snapshot_askers: BTreeMap<(ConversationId, SnapshotAsker), KeyRequestRate>,
     /// The slot objects of rotations that wait for the chunk path, whose
     /// records follow the upload (`GRP-283`).
     pub epoch_uploads: VecDeque<EpochUpload>,
@@ -752,17 +770,22 @@ pub(super) struct GroupQueues {
     pub clock_suspect: BTreeSet<ConversationId>,
     /// The time of the last sweep of the held records, in seconds.
     pub swept_at: u64,
+    /// The time of the last sweep of the marks of `GROUP_TAKEN`, in seconds.
+    pub taken_swept: u64,
     /// The chunks of chunked epoch-key records that this device fetches
     /// (`GRP-284`).
     pub epoch_chunks: VecDeque<(ConversationId, WantedChunk)>,
     /// The groups whose state upload runs (`DEV-298`).
     pub state_out: std::collections::BTreeSet<ConversationId>,
     /// The group states that this device fetches, by the subject of each
-    /// group.
-    pub state_in: VecDeque<([u8; 32], Box<umbra_wire::descriptor::FileDescriptor>)>,
+    /// group. The store holds the items (`DEV-363`).
+    pub state_in: BTreeMap<[u8; 32], super::group_sync::StateFetch>,
     /// The groups for which this admin writes a snapshot for a member
     /// behind the roster, with the roster epoch of that member (`GRP-330`).
     pub snapshot_jobs: VecDeque<(ConversationId, u32)>,
+    /// The snapshot jobs of a group whose authority path does not back each
+    /// role. The next sweep repairs the path first (`GRP-443`).
+    pub snapshot_repairs: VecDeque<(ConversationId, u32)>,
     /// The replica that the next `GSUB` of each group takes. The choice
     /// moves to the store when the `GSUB` goes, and not before
     /// (`GRP-204`).
@@ -835,6 +858,9 @@ pub(super) struct Watch {
     stored: u64,
     /// Whether this session asked the replica for an answer already.
     probed: bool,
+    /// Whether a `GKEY` waits for an epoch that this device lacks
+    /// (`GRP-450`).
+    holds_gkey: bool,
 }
 
 impl Watch {
@@ -850,6 +876,7 @@ impl Watch {
             beat: now,
             stored: 0,
             probed: false,
+            holds_gkey: false,
         }
     }
 
@@ -872,6 +899,7 @@ impl Watch {
         self.live = false;
         self.caught_up = false;
         self.probed = false;
+        self.holds_gkey = false;
     }
 }
 
@@ -1079,6 +1107,23 @@ fn recovered_key(conversation: ConversationId, epoch: u32) -> Vec<u8> {
 
 fn sent_key(conversation: ConversationId) -> Vec<u8> {
     [conversation.0.as_slice(), b"sent"].concat()
+}
+
+/// The key of the mark of a message that this device stored from a member
+/// index. Another member that takes the same `msg_id` marks another row.
+fn taken_key(message: &RowId, sender: u16) -> Vec<u8> {
+    [message.as_slice(), &sender.to_be_bytes()].concat()
+}
+
+fn taken_value(conversation: ConversationId, now: u64) -> Vec<u8> {
+    [conversation.0.as_slice(), &now.to_be_bytes()].concat()
+}
+
+/// The time of a mark in seconds, or none for a row that does not parse.
+fn taken_at(value: &[u8]) -> Option<u64> {
+    let at = value.get(16..24)?.try_into().ok()?;
+
+    Some(u64::from_be_bytes(at))
 }
 
 /// The key of the clock of a re-key of this member that waits for another
@@ -1302,8 +1347,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         fault.map_or(Ok(()), Err)
     }
 
-    /// Moves the member to new keys in one group. A closed group and a
-    /// group that no longer holds the member take no re-key. A rate of the
+    /// Moves the member to new keys in one group. A group that no longer
+    /// holds the member takes no re-key, and a closed group takes it when it
+    /// opens (`GRP-446`). A rate of the
     /// roster chain can hold a re-key back (`GRP-076`). A re-key can also
     /// wait for the index of the group after a snapshot (`GRP-329`). Either
     /// one gives `Busy`, and [`Client::expire_group_holds`] tries it again.
@@ -1314,10 +1360,6 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         now_ms: u64,
         rng: &mut R,
     ) -> Result<(), Error> {
-        if self.group_closed(conversation)? {
-            return Ok(());
-        }
-
         let group = self.group_of(conversation)?;
         if !group
             .roster()
@@ -1326,6 +1368,16 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         {
             return Ok(());
         }
+
+        // GRP-446: a closed group can open again, and the device that left
+        // the set still holds keys of it.
+        if self.group_closed(conversation)? {
+            if !self.rekey_waits(conversation)? {
+                self.put_clock(conversation, rekey_key(conversation), now_ms / 1_000, rng)?;
+            }
+            return Ok(());
+        }
+
         let fresh = umbra_core::group::join::JoinKeys::make(rng).map_err(|_| Error::Malformed)?;
         let object = match group.rekey_object(&fresh, rng) {
             Ok(object) => object,
@@ -2614,6 +2666,12 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         groups
             .key_answers_rate
             .retain(|(held, _), _| *held != conversation);
+        groups
+            .snapshot_askers
+            .retain(|(held, _), _| *held != conversation);
+        groups
+            .snapshot_repairs
+            .retain(|(held, _)| *held != conversation);
         groups
             .epoch_uploads
             .retain(|upload| upload.conversation != conversation);
@@ -4275,7 +4333,21 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         batch.commit()?;
         let message = MsgRef(row);
-        self.queue_group_post(conversation, Some(message), app, now_ms, rng)?;
+
+        // The message is in the store, thus a fault from here on is one of
+        // the message and not of the call. An error would let the user send
+        // the text again, and a new run would send both. A record that the
+        // work list holds already goes.
+        let queued = self.queue_group_post(conversation, Some(message), app, now_ms, rng);
+        let is_sealed = self
+            .groups
+            .posts
+            .iter()
+            .any(|post| post.message == Some(message));
+        if queued.is_err() && !is_sealed {
+            let failed = self.fail(&message, crate::FailureCause::NoPath, rng);
+            self.defer_fault(failed.err());
+        }
 
         Ok(message)
     }
@@ -5105,7 +5177,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     /// Gives each role holder that the authority path of this device does
     /// not back its role again, where the grant repairs that path
     /// (`GRP-443`).
-    fn repair_paths<R: CryptoRng + umbra_crypto::rand_core::TryCryptoRng + ?Sized>(
+    pub(super) fn repair_paths<R: CryptoRng + umbra_crypto::rand_core::TryCryptoRng + ?Sized>(
         &mut self,
         conversation: ConversationId,
         now_ms: u64,
@@ -5238,13 +5310,16 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 continue;
             }
 
-            // A delivery that an earlier call left owed goes now. A row
-            // that does not parse stops no scan of the other groups.
+            // A delivery that an earlier call left owed goes now. A fault of
+            // one group stops no scan of the other groups, and its delivery
+            // stays owed.
             if self.owns_channels()? {
                 match self.deliver_owed_owners(conversation, now_ms, rng) {
-                    Ok(()) => {}
+                    Err(error @ (Error::Storage | Error::Locked | Error::Closed)) => {
+                        return Err(error)
+                    }
                     Err(Error::Integrity) => self.note_integrity_fault(),
-                    Err(error) => return Err(error),
+                    _ => {}
                 }
             }
 
@@ -5529,17 +5604,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         )
     }
 
-    /// Takes back a slot object whose upload failed, below the limit.
+    /// Takes back a slot object whose upload failed, below the limit. At the
+    /// limit this run gives the upload up, and the kept slots stay in the
+    /// store: they hold the `GKEY` back (`GRP-362`), and the next run starts
+    /// the upload again (`GRP-406`).
     pub fn epoch_upload_failed(&mut self, mut upload: EpochUpload) {
         upload.tries = upload.tries.saturating_add(1);
         if upload.tries < EPOCH_UPLOAD_TRIES {
             self.groups.epoch_uploads.push_back(upload);
-            return;
         }
-
-        // The rotation gives the upload up, and the kept slots go with it.
-        let dropped = self.drop_epoch_upload(upload.conversation);
-        self.defer_fault(dropped.err());
     }
 
     /// The row that keeps the slot object of a chunked rotation.
@@ -5884,6 +5957,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         self.groups.swept_at = now;
+        let swept = self.sweep_taken(now);
+        self.defer_fault(swept.err());
         let mut released_any = false;
         for conversation in self.group_conversations()? {
             // A group that fails here stops no other group.
@@ -5943,6 +6018,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             if changed {
                 self.events.push_back(Event::Conversations);
             }
+
+            // GRP-443: a snapshot whose path backs each role again goes.
+            let _ = self.repair_snapshot_path(conversation, now_ms, rng);
 
             // GRP-433: a recovery of the roster that took no snapshot asks
             // again. A fault of it stops no other group.
@@ -6224,9 +6302,9 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 continue;
             }
 
-            let Some(epoch) = group.lacks_epoch() else {
+            if group.lacks_epoch().is_none() {
                 continue;
-            };
+            }
             if group.own_role().is_none() || group.replicas().is_none() {
                 continue;
             }
@@ -6238,8 +6316,12 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             {
                 continue;
             }
+            let Some(epoch) = group.epoch_to_ask(entry.2) else {
+                continue;
+            };
             if entry.0.allow(now) {
                 entry.1 = Some(now);
+                entry.2 = entry.2.wrapping_add(1);
                 due.push((conversation, epoch));
             }
         }
@@ -6293,7 +6375,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // GRP-330: a member behind the roster asks for a snapshot.
         if request.scope == KeyScope::RosterSnapshot {
-            self.on_snapshot_request(conversation, group, &request, now);
+            let asker = SnapshotAsker::Member(sender);
+            self.on_snapshot_request(conversation, group, asker, &request, now);
             return;
         }
 
@@ -6339,14 +6422,18 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         let now = now_ms / 1_000;
         let mut due = Vec::new();
         for conversation in self.group_conversations()? {
-            if !self.group_lapsed(conversation)? {
+            // A state that does not read leaves the row to `scanned_group`,
+            // which tells the user and stops no other group.
+            if !self.group_lapsed(conversation).unwrap_or(true) {
                 continue;
             }
 
-            let group = self.group_of(conversation)?;
-            let Some(epoch) = group.lacks_epoch() else {
+            let Some(group) = self.scanned_group(conversation)? else {
                 continue;
             };
+            if group.lacks_epoch().is_none() {
+                continue;
+            }
 
             let entry = self.groups.key_requests.entry(conversation).or_default();
             if entry
@@ -6355,8 +6442,12 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             {
                 continue;
             }
+            let Some(epoch) = group.epoch_to_ask(entry.2) else {
+                continue;
+            };
             if entry.0.allow(now) {
                 entry.1 = Some(now);
+                entry.2 = entry.2.wrapping_add(1);
                 due.push((conversation, epoch));
             }
         }
@@ -6429,7 +6520,8 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 && self.serves_key_request(from, now, rng)?
             {
                 let group = self.group_of(conversation)?;
-                self.on_snapshot_request(conversation, &group, &request, now);
+                let asker = SnapshotAsker::Contact(from);
+                self.on_snapshot_request(conversation, &group, asker, &request, now);
             }
             return Ok(());
         }
@@ -6790,12 +6882,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             // again now, and not before. A device that did not read its
             // backlog can hold an epoch that the group left. Its `GKEY`
             // would move a replica back to that epoch.
-            if group.lacks_epoch().is_none() {
-                self.queue_gkeys(conversation, group, false)?;
-            }
+            watch.holds_gkey = true;
         } else if now.saturating_sub(watch.stored) >= WATCH_STEP {
             self.put_clock(conversation, watch_key(conversation), now, rng)?;
             watch.stored = now;
+        }
+
+        if watch.holds_gkey && !group.awaits_epoch(now) {
+            self.queue_gkeys(conversation, group, false)?;
+            watch.holds_gkey = false;
         }
 
         self.groups.watch.insert(conversation, watch);
@@ -7438,6 +7533,10 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         // GRP-253, GRP-254: a record that waited past GROUP_ROSTER_WAIT
         // for its roster leaves, and the conversation shows a gap.
         let expired = group.expire_held(now_ms / 1_000);
+
+        // GRP-364: the record itself can move the group to the secret of
+        // another rotator, thus the comparison starts before it.
+        let before = Before::of(&group);
         let outcome = group.receive(record, now_ms / 1_000);
 
         // GRP-202: the cursor of that replica moves to the record.
@@ -7460,7 +7559,6 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             self.watch_record(conversation, which, slot, now_ms / 1_000);
         }
 
-        let before = Before::of(&group);
         let outcomes: VecDeque<Outcome> = outcome.into_iter().collect();
         let taken =
             self.take_outcomes(conversation, group, outcomes, before, false, now_ms, rng)?;
@@ -7581,7 +7679,14 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         self.drop_passed_adds(conversation)?;
 
-        self.follow_epoch_move(conversation, &group, &before, installed, rng)?;
+        self.follow_epoch_move(
+            conversation,
+            &group,
+            &before,
+            installed,
+            now_ms / 1_000,
+            rng,
+        )?;
 
         // GRP-402: owner credentials from another admin answer the call for
         // them, thus this admin stands down.
@@ -7941,8 +8046,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         let is_recovered = self
             .clock(&recovered_key(conversation, record.epoch))?
             .is_some();
-        let stored =
-            self.store_group_message(conversation, &record.app, sender, is_recovered, now_ms, rng)?;
+        let stored = self.store_group_message(
+            conversation,
+            group,
+            &record.app,
+            sender,
+            is_recovered,
+            now_ms,
+            rng,
+        )?;
         if let Some(message) = stored {
             self.after_group_store(conversation, group, message, &record.app, now, rng)?;
             match timer {
@@ -8022,6 +8134,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         group: &Group,
         before: &Before,
         installed: bool,
+        now: u64,
         rng: &mut R,
     ) -> Result<(), Error> {
         // GRP-363: an admin that installs an epoch it did not credential
@@ -8046,8 +8159,12 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
                 .watch
                 .get(&conversation)
                 .is_some_and(|watch| watch.caught_up);
-        if read_backlog && group.lacks_epoch().is_none() {
+        let sends_gkey = read_backlog && !group.awaits_epoch(now);
+        if sends_gkey {
             self.queue_gkeys(conversation, group, false)?;
+        }
+        if let Some(watch) = self.groups.watch.get_mut(&conversation) {
+            watch.holds_gkey = !sends_gkey;
         }
 
         // GRP-405: the epoch that a lapsed member lacked arrived, and
@@ -8061,14 +8178,97 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         Ok(())
     }
 
+    /// Whether this device stored the message at `row` of the member at
+    /// `sender` before (`GRP-445`). A member that sealed the record again
+    /// after a re-key sends it from its new index. An index whose keys a
+    /// rival changed is no such index (`GRP-369`).
+    fn was_taken(&self, group: &Group, row: &RowId, sender: u16) -> Result<bool, Error> {
+        let store = &self.open_ref()?.store;
+        let roster = group.roster();
+        let contested = roster
+            .rekey_replaced()
+            .is_some_and(|rival| rival.new_index == sender);
+        let earlier =
+            (0..sender).filter(|index| !contested && roster.successor_of(*index) == Some(sender));
+        for index in core::iter::once(sender).chain(earlier) {
+            let taken = store.row_id(GROUP_TAKEN, &taken_key(row, index));
+            if store.get(GROUP_TAKEN, &taken)?.is_some() {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Drops the oldest quarter of the marks of a group that holds
+    /// `GROUP_TAKEN_MAX` of them. A quarter at a time keeps the cost of the
+    /// list off each message.
+    fn bound_taken(&mut self, conversation: ConversationId) -> Result<(), Error> {
+        let store = &self.open_ref()?.store;
+        if store.count(GROUP_TAKEN, Some(&conversation.0))? < GROUP_TAKEN_MAX {
+            return Ok(());
+        }
+
+        let mut held: Vec<(u64, RowId)> = store
+            .list(GROUP_TAKEN, Some(&conversation.0))?
+            .into_iter()
+            .map(|(row, value)| (taken_at(&value).unwrap_or(0), row))
+            .collect();
+        held.sort_unstable();
+        let oldest = held
+            .into_iter()
+            .take(GROUP_TAKEN_MAX / 4)
+            .map(|(_, row)| row);
+
+        self.drop_taken(oldest)
+    }
+
+    /// Drops each mark past `GROUP_TAKEN_TTL`, once in each slot.
+    fn sweep_taken(&mut self, now: u64) -> Result<(), Error> {
+        let swept_at = self.groups.taken_swept;
+        if (swept_at..swept_at.saturating_add(GROUP_SLOT)).contains(&now) {
+            return Ok(());
+        }
+
+        let store = &self.open_ref()?.store;
+        let old: Vec<RowId> = store
+            .list(GROUP_TAKEN, None)?
+            .into_iter()
+            .filter(|(_, value)| {
+                taken_at(value).is_none_or(|at| now.saturating_sub(at) >= GROUP_TAKEN_TTL)
+            })
+            .map(|(row, _)| row)
+            .collect();
+        self.groups.taken_swept = now;
+
+        self.drop_taken(old.into_iter())
+    }
+
+    fn drop_taken(&mut self, rows: impl Iterator<Item = RowId>) -> Result<(), Error> {
+        let mut rows = rows.peekable();
+        if rows.peek().is_none() {
+            return Ok(());
+        }
+
+        let open = self.open_mut()?;
+        let mut batch = open.store.begin();
+        for row in rows {
+            batch.delete(GROUP_TAKEN, row);
+        }
+
+        Ok(batch.commit()?)
+    }
+
     /// Stores one message of a group that arrived, with its sender row, and
     /// raises its event. The second copy of one record drops at its
     /// `msg_id` (`WIR-065`). The sender row holds a wait mark until the
     /// steps after the store end. A copy that finds the mark gives the
     /// message again, thus those steps run again.
+    #[allow(clippy::too_many_arguments)]
     fn store_group_message<R: CryptoRng + ?Sized>(
         &mut self,
         conversation: ConversationId,
+        group: &Group,
         app: &[u8],
         sender: u16,
         is_recovered: bool,
@@ -8103,6 +8303,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             return Ok(Some(message));
         }
 
+        // GRP-445: this copy is one of a message that left the store.
+        if self.was_taken(group, &row, sender)? {
+            return Ok(None);
+        }
+
+        self.bound_taken(conversation)?;
+        let open = self.open_mut()?;
+        let taken = open.store.row_id(GROUP_TAKEN, &taken_key(&row, sender));
+
         // GRP-142: the answer resolves inside this group, as a reference.
         let mut kept = Zeroizing::new(app.to_vec());
         if super::keep_reply_as_reference(&mut kept, &open.device_set_key).is_err() {
@@ -8131,6 +8340,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             row,
             Some(conversation.0),
             &waits,
+            rng,
+        )?;
+        batch.put(
+            GROUP_TAKEN,
+            taken,
+            Some(conversation.0),
+            &taken_value(conversation, now_ms / 1_000),
             rng,
         )?;
 
@@ -8585,7 +8801,7 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // GRP-362: a replica takes no `GKEY` before it accepted the
         // epoch-key record of this device.
-        let waits = self.rotation_waits(conversation)?;
+        let waits = self.rotation_waits(conversation, group)?;
         let each = replicas
             .iter()
             .zip(held.taken)
@@ -8643,19 +8859,22 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
     fn rotation_waits(
         &self,
         conversation: ConversationId,
+        group: &Group,
     ) -> Result<[bool; GROUP_REPLICAS], Error> {
-        let uploads = &self.groups.epoch_uploads;
-        if uploads.iter().any(|held| held.conversation == conversation) {
-            return Ok([true; GROUP_REPLICAS]);
-        }
-
-        // The upload of a chunked rotation waits in the store alone while
-        // its transfer runs and after a run that ended.
+        // A kept upload holds the `GKEY` of its own secret alone. The epoch
+        // of another rotator, and a later one, do not wait for it.
+        let is_own = group.epoch_rotator().is_some_and(|rotator| {
+            rotator == group.own_index()
+                || group.roster().successor_of(rotator) == Some(group.own_index())
+        });
         let mut waits = [false; GROUP_REPLICAS];
         let store = &self.open_ref()?.store;
         let upload = store.row_id(OWN_EPOCH, &upload_key(conversation));
-        if store.get(OWN_EPOCH, &upload)?.is_some() {
-            return Ok([true; GROUP_REPLICAS]);
+        if let Some(plain) = store.get(OWN_EPOCH, &upload)?.map(Zeroizing::new) {
+            let epoch = plain.get(..4) == Some(group.epoch().to_be_bytes().as_slice());
+            if epoch && is_own {
+                return Ok([true; GROUP_REPLICAS]);
+            }
         }
 
         for (row, plain) in store.list(GROUP_UNSENT, Some(&conversation.0))? {
@@ -8877,7 +9096,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         rng: &mut R,
     ) -> Result<(), Error> {
         for conversation in self.group_conversations()? {
-            self.ask_to_return(conversation, now_ms, rng)?;
+            // A fault of one group stops no other group. A fault of the
+            // storage ends the scan.
+            match self.ask_to_return(conversation, now_ms, rng) {
+                Err(error @ (Error::Storage | Error::Locked | Error::Closed)) => return Err(error),
+                Err(Error::Integrity) => self.note_integrity_fault(),
+                _ => {}
+            }
         }
 
         Ok(())
@@ -9600,6 +9825,19 @@ mod tests {
         now: u64,
         rng: &mut Rng,
     ) -> (ConversationId, [u8; 32], Vec<u8>) {
+        admit_beside(admin, joiner, &mut [], group, peers, now, rng)
+    }
+
+    /// As [`admit`], and each of `members` reads the add.
+    fn admit_beside(
+        admin: &mut Device,
+        joiner: &mut Device,
+        members: &mut [&mut Device],
+        group: ConversationId,
+        peers: (ContactId, ContactId),
+        now: u64,
+        rng: &mut Rng,
+    ) -> (ConversationId, [u8; 32], Vec<u8>) {
         let at_admin = admin.conversation_for(&peers.0 .0).unwrap();
         let at_joiner = joiner.conversation_for(&peers.1 .0).unwrap();
         let group_id = admin.group_info(group).unwrap().group_id;
@@ -9624,7 +9862,7 @@ mod tests {
             .find(|held| held.from == at_admin && held.group_id == group_id)
             .unwrap();
         let admission = admin.add_joiner(waiting, now * 1_000 + 400, rng).unwrap();
-        carry(admin, &mut [], &mut 0, now, rng);
+        carry(admin, members, &mut 0, now, rng);
         admin
             .admit_joiner(
                 waiting,
@@ -11071,6 +11309,82 @@ mod tests {
         assert_eq!(epoch(&admin), before + 2);
     }
 
+    /// A request of `asker` for the snapshot of `group`.
+    fn ask_snapshot(admin: &mut Device, group: ConversationId, asker: SnapshotAsker, now: u64) {
+        let held = admin.group_of(group).unwrap();
+        let request = KeyRequest {
+            scope: KeyScope::RosterSnapshot,
+            id: *held.group_id(),
+            epoch: 0,
+            index: 0,
+        };
+        admin.on_snapshot_request(group, &held, asker, &request, now);
+    }
+
+    #[test]
+    fn a_snapshot_for_a_member_behind_waits_until_the_path_backs_each_role() {
+        let mut rng = Rng(365);
+        let mut admin = new_client(&mut rng);
+        let mut rekeyed = new_client(&mut rng);
+        let group = new_group(&mut admin, &mut rng);
+        let peers = (AT_ADMIN, AT_JOINER);
+        invite(&mut admin, &mut rekeyed, group, peers, T0 + 1, &mut rng);
+        let ms = |seconds: u64| seconds * 1_000;
+        let mut seq = 20;
+        admin
+            .set_group_role(group, 1, Role::Admin, ms(T0 + 10), &mut rng)
+            .unwrap();
+        carry(&mut admin, &mut [&mut rekeyed], &mut seq, T0 + 10, &mut rng);
+        rekeyed.rekey_groups(ms(T0 + 20), &mut rng).unwrap();
+        carry(&mut rekeyed, &mut [&mut admin], &mut seq, T0 + 20, &mut rng);
+
+        // The owner lost the grant before the re-key, thus its path verifies
+        // for no holder.
+        forget_path_entries(&mut admin, group, |control| {
+            control.control_type == ControlType::GrantingEpoch
+        });
+        ask_snapshot(&mut admin, group, SnapshotAsker::Member(2), T0 + 30);
+        assert!(admin.take_snapshot_job().is_none());
+
+        // GRP-443: the sweep repairs the path, and the snapshot then goes.
+        admin
+            .expire_group_holds(ms(T0 + 40 + DAY), &mut rng)
+            .unwrap();
+        let job = admin.take_snapshot_job().unwrap();
+        let snapshot = umbra_wire::group::control::RosterSnapshot::parse(&job.snapshot).unwrap();
+        let mut held = admin.group_of(group).unwrap();
+        let creator_pk = admin.creator_roster_pk(group, &mut held).unwrap();
+        assert!(held
+            .roster()
+            .unbacked(snapshot.path, &creator_pk)
+            .is_empty());
+        assert!(admin.take_snapshot_job().is_none());
+    }
+
+    #[test]
+    fn a_member_that_asks_for_snapshots_again_and_again_leaves_the_answers_of_another() {
+        let mut rng = Rng(366);
+        let mut admin = new_client(&mut rng);
+        let mut other = new_client(&mut rng);
+        let group = new_group(&mut admin, &mut rng);
+        let peers = (AT_ADMIN, AT_JOINER);
+        invite(&mut admin, &mut other, group, peers, T0 + 1, &mut rng);
+
+        // GRP-451: the admin answers two requests of one member in a day.
+        let served = (0..umbra_core::group::KEY_REQUEST_RATE)
+            .filter(|_| {
+                ask_snapshot(&mut admin, group, SnapshotAsker::Member(1), T0 + 10);
+                admin.take_snapshot_job().is_some()
+            })
+            .count();
+        assert_eq!(served, 2);
+
+        ask_snapshot(&mut admin, group, SnapshotAsker::Member(2), T0 + 11);
+        assert!(admin.take_snapshot_job().is_some());
+        ask_snapshot(&mut admin, group, SnapshotAsker::Member(1), T0 + 11 + DAY);
+        assert!(admin.take_snapshot_job().is_some());
+    }
+
     #[test]
     fn a_message_that_waited_while_its_member_fell_to_observer_fails_on_each_device() {
         for linked in [false, true] {
@@ -11460,6 +11774,78 @@ mod tests {
         let again: Vec<GroupRekey> = core::iter::from_fn(|| client.take_group_rekey()).collect();
         assert_eq!(again.len(), GROUP_REPLICAS);
         assert!(again.iter().all(|job| job.write_pk == write_pk));
+    }
+
+    /// The record `bytes` with the epoch field `epoch` in place of `from`,
+    /// as a party makes it that holds the write key alone.
+    fn with_epoch(bytes: &[u8], from: u32, epoch: u32) -> Vec<u8> {
+        let at = bytes
+            .windows(4)
+            .position(|field| field == from.to_be_bytes())
+            .unwrap();
+        let mut out = bytes.to_vec();
+        out[at..at + 4].copy_from_slice(&epoch.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn a_false_record_of_a_later_epoch_stops_no_gkey_and_no_request_of_a_true_epoch() {
+        let mut rng = Rng(314);
+        let mut client = new_client(&mut rng);
+        let mut other = new_client(&mut rng);
+        let group = new_group(&mut client, &mut rng);
+        let peers = (AT_ADMIN, AT_JOINER);
+        let member = invite(&mut client, &mut other, group, peers, T0 + 1, &mut rng);
+        let ms = |seconds: u64| seconds * 1_000;
+        while client.take_group_rekey().is_some() {}
+
+        // The member rotates an aged epoch and writes under the new one.
+        let later = T0 + 31 * DAY;
+        other.rotate_group(member, ms(later), &mut rng).unwrap();
+        let rotation = other.take_group_post().unwrap();
+        assert!(rotation.is_rotation);
+        let record_of = |other: &mut Device, text: &str, rng: &mut Rng| {
+            say(other, member, text, later, rng);
+            other.take_group_post().unwrap().record
+        };
+        let genuine = record_of(&mut other, "genuine", &mut rng);
+        let first = with_epoch(&record_of(&mut other, "first", &mut rng), 2, u32::MAX);
+        let second = with_epoch(&record_of(&mut other, "second", &mut rng), 2, u32::MAX);
+
+        let mut reading = BTreeSet::new();
+        pump(&mut client, &mut reading, later + 10, &mut rng);
+        for (seq, record) in [(40, &first), (41, &second), (42, &genuine)] {
+            client
+                .on_group_record(&QUEUES[0], seq, record, ms(later + 11), &mut rng)
+                .unwrap();
+        }
+
+        // GRP-449: the requests take each epoch in turn.
+        let asked = client.groups_lacking_epoch(ms(later + 11)).unwrap();
+        assert_eq!(asked, [(group, u32::MAX)]);
+        let asked = client
+            .groups_lacking_epoch(ms(later + 11 + GROUP_SLOT))
+            .unwrap();
+        assert_eq!(asked, [(group, 2)]);
+
+        // GRP-450: the epoch installs, and its `GKEY` waits for the bound of
+        // the false records.
+        client
+            .on_group_record(&QUEUES[0], 43, &rotation.record, ms(later + 12), &mut rng)
+            .unwrap();
+        assert_eq!(client.group_of(group).unwrap().epoch(), 2);
+        let end = later + 11 + umbra_core::group::GKEY_HOLD;
+        for at in (later + 60..end).step_by(60) {
+            pump(&mut client, &mut reading, at, &mut rng);
+            assert!(client.take_group_rekey().is_none());
+        }
+        pump(&mut client, &mut reading, end, &mut rng);
+        let jobs: Vec<GroupRekey> = core::iter::from_fn(|| client.take_group_rekey()).collect();
+        assert_eq!(jobs.len(), GROUP_REPLICAS);
+
+        // The `GKEY` goes one time.
+        pump(&mut client, &mut reading, end + 60, &mut rng);
+        assert!(client.take_group_rekey().is_none());
     }
 
     #[test]
@@ -12463,28 +12849,34 @@ mod tests {
             admin.commit_writes(vec![write], rng).unwrap();
         };
         put(&mut admin, epoch, &mut rng);
-        assert_eq!(admin.rotation_waits(group).unwrap(), [true; GROUP_REPLICAS]);
+        let waits = |admin: &Device| {
+            let held = admin.group_of(group).unwrap();
+            admin.rotation_waits(group, &held).unwrap()
+        };
+        assert_eq!(waits(&admin), [true; GROUP_REPLICAS]);
         restart(&mut admin, T0 + 1, &mut rng);
         let taken = admin.take_epoch_upload().unwrap();
         assert_eq!(taken.epoch, epoch);
 
-        // An upload that the rotation gives up leaves no row.
+        // GRP-362: a run that gives the upload up sends no `GKEY` of an
+        // epoch that no replica took, and the next run uploads it again.
         let mut failed = taken;
         failed.tries = EPOCH_UPLOAD_TRIES;
         admin.epoch_upload_failed(failed);
-        assert_eq!(
-            admin.rotation_waits(group).unwrap(),
-            [false; GROUP_REPLICAS]
-        );
+        assert!(admin.take_epoch_upload().is_none());
+        assert_eq!(waits(&admin), [true; GROUP_REPLICAS]);
+        while admin.take_group_rekey().is_some() {}
+        let held = admin.group_of(group).unwrap();
+        admin.queue_gkeys(group, &held, false).unwrap();
+        assert!(admin.take_group_rekey().is_none());
+        restart(&mut admin, T0 + 1, &mut rng);
+        assert!(admin.take_epoch_upload().is_some());
 
         // The slots of an epoch that the group left go at the new run.
         put(&mut admin, epoch + 5, &mut rng);
         restart(&mut admin, T0 + 2, &mut rng);
         assert!(admin.take_epoch_upload().is_none());
-        assert_eq!(
-            admin.rotation_waits(group).unwrap(),
-            [false; GROUP_REPLICAS]
-        );
+        assert_eq!(waits(&admin), [false; GROUP_REPLICAS]);
     }
 
     #[test]
@@ -12650,5 +13042,363 @@ mod tests {
                 assert!(store.get(OWN_EPOCH, &mark).unwrap().is_none());
             }
         }
+    }
+
+    /// GRP-445: a message that left the store does not come back from the
+    /// copy of the other replica.
+    #[test]
+    fn a_removed_message_does_not_come_back_from_the_other_replica() {
+        let mut rng = Rng(410);
+        let mut admin = new_client(&mut rng);
+        let mut joiner = new_client(&mut rng);
+        let group = new_group(&mut admin, &mut rng);
+        let peers = (AT_ADMIN, AT_JOINER);
+        let member = invite(&mut admin, &mut joiner, group, peers, T0 + 1, &mut rng);
+        while admin.take_group_post().is_some() {}
+
+        let sent = say(&mut admin, group, "gone", T0 + 10, &mut rng);
+        let record = admin.take_group_post().unwrap().record;
+        let at = (T0 + 11) * 1_000;
+        let held = joiner
+            .on_group_record(&QUEUES[0], 1, &record, at, &mut rng)
+            .unwrap()
+            .unwrap();
+        joiner.delete_for_me(&held).unwrap();
+        restart(&mut joiner, T0 + 12, &mut rng);
+        let copy = joiner.on_group_record(&QUEUES[1], 1, &record, at, &mut rng);
+        assert_eq!(copy.unwrap(), None);
+        assert!(joiner.messages(member).unwrap().is_empty());
+
+        // The mark names its sender, thus another member takes no message
+        // away with the same identifier.
+        let held_group = joiner.group_of(member).unwrap();
+        assert!(joiner.was_taken(&held_group, &held.0, 0).unwrap());
+        assert!(!joiner.was_taken(&held_group, &held.0, 1).unwrap());
+
+        // A placeholder that the user clears leaves no way back either.
+        let record = {
+            say(&mut admin, group, "removed", T0 + 20, &mut rng);
+            admin.take_group_post().unwrap().record
+        };
+        let at = (T0 + 21) * 1_000;
+        let held = joiner
+            .on_group_record(&QUEUES[0], 2, &record, at, &mut rng)
+            .unwrap()
+            .unwrap();
+        joiner.leave_placeholder(member, held, &mut rng).unwrap();
+        joiner.delete_for_me(&held).unwrap();
+        let copy = joiner.on_group_record(&QUEUES[1], 2, &record, at, &mut rng);
+        assert_eq!(copy.unwrap(), None);
+        assert!(joiner.messages(member).unwrap().is_empty());
+
+        // No copy opens after `GROUP_TAKEN_TTL`, and the marks go.
+        let marks = |client: &Device| {
+            let store = &client.open_ref().unwrap().store;
+            store.count(GROUP_TAKEN, None).unwrap()
+        };
+        joiner.sweep_taken(T0 + 11 + GROUP_TAKEN_TTL - 1).unwrap();
+        assert_eq!(marks(&joiner), 2);
+        joiner
+            .sweep_taken(T0 + 21 + GROUP_TAKEN_TTL + GROUP_SLOT)
+            .unwrap();
+        assert_eq!(marks(&joiner), 0);
+        assert_eq!(admin.messages(group).unwrap().len(), 2);
+        assert!(admin.info(&sent).is_ok());
+    }
+
+    /// GRP-446: a closed group owes the re-key, and it goes when the group
+    /// opens.
+    #[test]
+    fn a_closed_group_rekeys_when_it_opens() {
+        let mut rng = Rng(411);
+        let mut client = new_client(&mut rng);
+        let group = new_group(&mut client, &mut rng);
+        client.close_group(group, &mut rng).unwrap();
+        client.rekey_groups((T0 + 10) * 1_000, &mut rng).unwrap();
+        client
+            .expire_group_holds((T0 + 100) * 1_000, &mut rng)
+            .unwrap();
+        assert_eq!(client.group_info(group).unwrap().own_index, 0);
+
+        restart(&mut client, T0 + 110, &mut rng);
+        client.group_queue_reached(&QUEUES[1], &mut rng).unwrap();
+        client
+            .expire_group_holds((T0 + 200) * 1_000, &mut rng)
+            .unwrap();
+        assert_eq!(client.group_info(group).unwrap().own_index, 1);
+        assert!(!client.rekey_waits(group).unwrap());
+    }
+
+    /// Makes `client` a linked device that does not hold `group` yet. The
+    /// two devices of a set share the keys of the row identifiers, thus one
+    /// store plays both.
+    fn link_without(client: &mut Device, group: ConversationId, rng: &mut Rng) {
+        let identity = umbra_core::devset::link::DeviceIdentity::generate("Tablet", rng);
+        client.put_device_identity(&identity, false, rng).unwrap();
+
+        let rows = client.membership_rows(group).unwrap();
+        let open = client.open_mut().unwrap();
+        let mut batch = open.store.begin();
+        for (table, row) in rows {
+            batch.delete(table, row);
+        }
+        batch.delete(GROUP, group.0);
+        batch.commit().unwrap();
+        restart(client, T0 + 3, rng);
+        assert!(!client.is_group(group).unwrap());
+    }
+
+    /// DEV-363: the item that names a group state stays until the state is
+    /// here or its object is gone.
+    #[test]
+    fn a_group_state_item_outlives_a_restart_and_a_failed_fetch() {
+        use umbra_wire::descriptor::{ChunkRef, FileDescriptor, Level};
+        let mut rng = Rng(412);
+        let mut tablet = new_client(&mut rng);
+        let group = new_group(&mut tablet, &mut rng);
+        let group_id = tablet.group_info(group).unwrap().group_id;
+        let state = tablet.group_state_object(group, T0 + 2).unwrap();
+        link_without(&mut tablet, group, &mut rng);
+        let set_key = &tablet.open_ref().unwrap().device_set_key;
+        let subject = umbra_core::devset::sync::group_subject(set_key, &group_id);
+        let item = |seed: u8| {
+            let descriptor = FileDescriptor {
+                level: Level::Data,
+                file_key: Secret::new([seed; 32]),
+                file_nonce: [7; 24],
+                commit: [8; 32],
+                digest: [9; 32],
+                media_seconds: 0,
+                padded_size: umbra_wire::descriptor::CHUNK_SIZE,
+                mime_class: 0,
+                pixel_w: 0,
+                pixel_h: 0,
+                refs: vec![ChunkRef {
+                    relay_id: [1; 32],
+                    chunk_id: [2; 32],
+                    cred_pk: [3; 32],
+                    replicas: [[4; 12], [5; 12]],
+                }],
+            };
+            let mut value = vec![0u8; descriptor.len()];
+            descriptor.encode(&mut value).unwrap();
+            value
+        };
+        let now = crate::clock::unix_now();
+
+        // One fetch of an item runs at a time, and a new run starts it
+        // again.
+        tablet
+            .on_group_state_item(subject, &item(6), &mut rng)
+            .unwrap();
+        assert!(tablet.take_group_fetch(now).is_some());
+        assert!(tablet.take_group_fetch(now).is_none());
+        restart(&mut tablet, now, &mut rng);
+        let (_, first, _) = tablet.take_group_fetch(now).unwrap();
+
+        // A fetch that failed goes again after its wait.
+        tablet.group_fetch_ended(&subject, &first, false, now);
+        assert!(tablet.take_group_fetch(now).is_none());
+        let later = now + 3_600;
+        assert!(tablet.take_group_fetch(later).is_some());
+
+        // A later item goes at once, and the end of the first fetch takes
+        // nothing from it.
+        tablet
+            .on_group_state_item(subject, &item(7), &mut rng)
+            .unwrap();
+        let (_, second, _) = tablet.take_group_fetch(later).unwrap();
+        assert_ne!(first, second);
+        tablet.group_fetch_ended(&subject, &first, true, later);
+        restart(&mut tablet, later, &mut rng);
+        assert!(tablet.take_group_fetch(later).is_some());
+
+        tablet
+            .group_fetched(&subject, &second, &state, later, &mut rng)
+            .unwrap();
+        assert_eq!(tablet.group_conversations().unwrap().len(), 1);
+        restart(&mut tablet, later, &mut rng);
+        assert!(tablet.take_group_fetch(later + DAY).is_none());
+
+        // An object that is gone ends its item, and so does the age.
+        tablet
+            .on_group_state_item(subject, &item(8), &mut rng)
+            .unwrap();
+        let (_, gone, _) = tablet.take_group_fetch(later).unwrap();
+        tablet.group_fetch_ended(&subject, &gone, true, later);
+        assert!(tablet.take_group_fetch(later + DAY).is_none());
+        tablet
+            .on_group_state_item(subject, &item(9), &mut rng)
+            .unwrap();
+        assert!(tablet.take_group_fetch(later + 31 * DAY).is_none());
+    }
+
+    /// DEV-301: two re-keys that arrive before the state of their group both
+    /// wait, and they apply in the order of the chain.
+    #[test]
+    fn two_rekey_items_of_one_group_wait_together() {
+        let mut rng = Rng(413);
+        let mut tablet = new_client(&mut rng);
+        let group = new_group(&mut tablet, &mut rng);
+        let group_id = tablet.group_info(group).unwrap().group_id;
+        let state = tablet.group_state_object(group, T0 + 2).unwrap();
+        let mut held = tablet.group_of(group).unwrap();
+        let mut rekey = |at: u64| {
+            let fresh = umbra_core::group::join::JoinKeys::make(&mut rng).unwrap();
+            let object = held.rekey_object(&fresh, &mut rng).unwrap();
+            held.adopt_rekey(&object, &fresh.seed, at).unwrap();
+            [fresh.seed.expose().as_slice(), &object].concat()
+        };
+        let (first, second) = (rekey(T0 + 3), rekey(T0 + 4));
+
+        link_without(&mut tablet, group, &mut rng);
+        let set_key = &tablet.open_ref().unwrap().device_set_key;
+        let subject = umbra_core::devset::sync::group_subject(set_key, &group_id);
+        // The arrival of the state reads the clock of the device.
+        let at = crate::clock::unix_now() * 1_000;
+        for item in [&second, &first, &second] {
+            tablet
+                .on_group_rekey_item(subject, item, at, &mut rng)
+                .unwrap();
+        }
+        tablet
+            .apply_group_state(&subject, &state, &mut rng)
+            .unwrap();
+        assert_eq!(tablet.group_info(group).unwrap().own_index, 2);
+        let store = &tablet.open_ref().unwrap().store;
+        let held = store.list(crate::client::group_sync::REKEY_HELD, None);
+        assert!(held.unwrap().is_empty());
+    }
+
+    /// GRP-364: a content record under the alternate secret moves the
+    /// current one with no install, and each replica takes its `GKEY`.
+    #[test]
+    fn a_message_under_the_alternate_secret_sends_its_gkey() {
+        let mut rng = Rng(414);
+        let mut admin = new_client(&mut rng);
+        let mut first = new_client(&mut rng);
+        let mut second = new_client(&mut rng);
+        let mut writer = new_client(&mut rng);
+        let group = new_group(&mut admin, &mut rng);
+        let at_first = invite(
+            &mut admin,
+            &mut first,
+            group,
+            (AT_ADMIN, AT_JOINER),
+            T0 + 1,
+            &mut rng,
+        );
+        let mut join = |joiner: &mut Device, members: &mut [&mut Device], seed: u8, now: u64| {
+            let peers = (ContactId([seed; 32]), ContactId([seed + 1; 32]));
+            let (from, group_id, snapshot) =
+                admit_beside(&mut admin, joiner, members, group, peers, now, &mut rng);
+            joiner
+                .accept_group_admit(from, &group_id, &snapshot, now + 1, &mut rng)
+                .unwrap()
+        };
+        let at_second = join(&mut second, &mut [&mut first], 0x61, T0 + 10);
+        let at_writer = join(&mut writer, &mut [&mut first, &mut second], 0x71, T0 + 20);
+
+        // GRP-360: the epoch is aged, and two plain members rotate at one
+        // time. The writer reads the record of the second one alone.
+        let later = T0 + 31 * DAY;
+        let ms = later * 1_000;
+        first.rotate_group(at_first, ms, &mut rng).unwrap();
+        second.rotate_group(at_second, ms, &mut rng).unwrap();
+        let one = first.take_group_post().unwrap();
+        let two = second.take_group_post().unwrap();
+        assert!(one.is_rotation && two.is_rotation);
+        writer
+            .on_group_record(&QUEUES[0], 50, &two.record, ms + 1_000, &mut rng)
+            .unwrap();
+        say(
+            &mut writer,
+            at_writer,
+            "under the second",
+            later + 2,
+            &mut rng,
+        );
+        let text = writer.take_group_post().unwrap();
+
+        for (seq, post) in [(50, &one), (51, &two)] {
+            admin
+                .on_group_record(&QUEUES[0], seq, &post.record, ms + 1_000, &mut rng)
+                .unwrap();
+        }
+        assert_eq!(admin.group_of(group).unwrap().epoch_rotator(), Some(1));
+        while admin.take_group_rekey().is_some() {}
+
+        admin
+            .on_group_record(&QUEUES[0], 52, &text.record, ms + 3_000, &mut rng)
+            .unwrap()
+            .unwrap();
+        let held = admin.group_of(group).unwrap();
+        assert_eq!(held.epoch_rotator(), Some(2));
+        let write_pk = held.credentials().unwrap().write_public();
+        let jobs: Vec<GroupRekey> = core::iter::from_fn(|| admin.take_group_rekey()).collect();
+        assert_eq!(jobs.len(), GROUP_REPLICAS);
+        assert!(jobs.iter().all(|job| job.write_pk == write_pk));
+    }
+
+    /// A send that gives an error stored no message, thus a second send of
+    /// the same text makes no second message.
+    #[test]
+    fn a_send_that_fails_leaves_no_message_behind() {
+        for writes in 0..6 {
+            let mut rng = Rng(415 + u64::from(writes) * 7);
+            let mut client = new_client(&mut rng);
+            let group = new_group(&mut client, &mut rng);
+            while client.take_group_post().is_some() {}
+            let mut draft = client.new_draft(group);
+            draft.set_text(&units("once")).unwrap();
+            let sent = stop_after(writes, || {
+                client.send_draft(draft, (T0 + 10) * 1_000, &mut rng)
+            });
+            restart(&mut client, T0 + 20, &mut rng);
+            let held = client.messages(group).unwrap().len();
+            assert_eq!(held, usize::from(sent.is_ok()), "{writes} batches");
+        }
+    }
+
+    #[test]
+    fn a_group_that_does_not_read_stops_no_scan() {
+        let mut rng = Rng(422);
+        let mut client = new_client(&mut rng);
+        let group = new_group(&mut client, &mut rng);
+        let row = [0; 16];
+        let write = RowWrite::Put(GROUP, row, None, Zeroizing::new(vec![0xFF; 40]));
+        client.commit_writes(vec![write], &mut rng).unwrap();
+        assert_eq!(client.group_conversations().unwrap().len(), 2);
+
+        let at = (T0 + 10) * 1_000;
+        client.ask_lost_groups(at, &mut rng).unwrap();
+        client.groups_owing_owners(at, &mut rng).unwrap();
+        client.groups_to_ask_pairwise(at).unwrap();
+        assert!(client.group_info(group).is_ok());
+    }
+
+    /// GRP-089: a second hide of one message changes nothing, and it leaves
+    /// no note.
+    #[test]
+    fn a_repeated_hide_leaves_no_second_note() {
+        use crate::client::MOD_HIDE;
+        let mut rng = Rng(423);
+        let mut client = new_client(&mut rng);
+        let group = new_group(&mut client, &mut rng);
+        let message = say(&mut client, group, "off topic", T0 + 10, &mut rng);
+        let action = umbra_wire::group::control::ModAction {
+            action: MOD_HIDE,
+            target: [0x5E; 16],
+            author_hint: 0xFFFF,
+        };
+        assert!(client.info(&message).is_ok());
+        for at in [T0 + 11, T0 + 12] {
+            client
+                .apply_moderation(group, Role::Owner, &[action], at * 1_000, &mut rng)
+                .unwrap();
+        }
+        let notes = client.moderation_notes(group).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].hidden, 1);
     }
 }

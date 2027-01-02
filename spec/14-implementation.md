@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 14: Implementation Requirements and Assurance
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -44,7 +44,7 @@ the third register carries a rule.**
 | Register | Content | Cap |
 | --- | --- | --- |
 | **R1** message core | The six primitives of Part 5 §5.1 | **40** transitive crates on a target triple |
-| **R2** auxiliary | The nine auxiliary primitives of Part 5 §5.1 | **30** more transitive crates above the R1 graph |
+| **R2** auxiliary | The ten auxiliary primitives of Part 5 §5.1 | **30** more transitive crates above the R1 graph |
 | **R3** platform | Transport, storage, async runtime, FFI, and build tooling | No number in v1. §14.2.3 gives the rule |
 
 The combined cap for R1 and R2 is **70** transitive crates. **[IMP-002]** A
@@ -81,7 +81,7 @@ of §14.2.4 writes.
 
 ### 14.2.2 Register R2: the auxiliary primitives
 
-Part 5 §5.1 registers nine auxiliary primitives. The table below gives the
+Part 5 §5.1 registers ten auxiliary primitives. The table below gives the
 likely pure-Rust crate for each one. **Each count in the last column is an
 estimate.** `DEPENDENCIES.md` holds the measured counts. A count is the number
 of crates that the row adds above the R1 graph. A crate that two rows share
@@ -102,8 +102,8 @@ counts one time.
 
 The low column sums to 13, and the high column sums to 25. Thus the estimate
 for R1 and R2 together is 50 to 62 crates, against the combined cap of 70.
-`DEPENDENCIES.md` holds the measured count. AUX-1 alone takes half of the R2
-cap.
+`DEPENDENCIES.md` holds the measured count. In the estimate AUX-8 takes the
+most crates.
 
 The cap of 30 is a real limit, and four decisions make it reachable. Each
 decision is already in another Part:
@@ -203,9 +203,9 @@ its removal.
 
 | Candidate | Saving (estimate) | The cost of the removal |
 | --- | --- | --- |
-| **AUX-1** blind RSA-2048 | 14–18 crates | This is the largest saving, and it is the most expensive one. Part 13 §13.3.1 gives a third-party relay offline verification with the public key of the project alone. Without AUX-1, that relay verifies the first-party token of §13.3.2. That token is privately verifiable, thus the relay needs a shared secret with the issuer. A self-hosted operator then has to trust the issuer, and the self-hosting position of Part 13 fails |
-| **AUX-8** Equi-X | 4–6 crates | Part 13 §13.8 loses the surge valve at a relay under queue pressure. Argon2id (AUX-4) holds the puzzle in place of Equi-X. But Argon2id gives no asymmetry against an ASIC and against a GPU. It also costs more RAM on the slowest supported phone |
-| **AUX-4** Argon2id | 3–5 crates | §14.6.4 loses the memory-hard step of the at-rest construction. The secure-element entanglement stays, thus a brute force attack still runs on the seized device. But the cost for each try falls from about 3 s to the cost of one secure-element operation. Of the three primitive removals with a real saving, this one costs the most protection |
+| **AUX-1** blind RSA-2048 | 1 crate | The saving is small, because the graph holds no `rsa` crate. The cost is the largest of this table. Part 13 §13.3.1 gives a third-party relay offline verification with the public key of the project alone. Without AUX-1, that relay verifies the first-party token of §13.3.2. That token is privately verifiable, thus the relay needs a shared secret with the issuer. A self-hosted operator then has to trust the issuer, and the self-hosting position of Part 13 fails |
+| **AUX-8** Equi-X | 4–8 crates | Part 13 §13.8 loses the surge valve at a relay under queue pressure. Argon2id (AUX-4) holds the puzzle in place of Equi-X. But Argon2id gives no asymmetry against an ASIC and against a GPU. It also costs more RAM on the slowest supported phone |
+| **AUX-4** Argon2id | 3–5 crates | §14.6.4 loses the memory-hard step of the at-rest construction. The secure-element entanglement stays, thus a brute force attack still runs on the seized device. But the cost for each try falls from about 3 s to the cost of one secure-element operation. Of the two primitive removals with a real saving, this one costs the most protection |
 | **AUX-3** ECVRF | 0–1 crate | Part 9 §9.12 vendors the module already, thus the saving is close to zero. The removal costs the blind directory index of Part 9 §9.5. This candidate gives no saving that pays for its cost |
 | Runtime SIMD detection | 2 crates | This is not a primitive. §14.3 gives the full analysis. The removal drops `cpufeatures` and `libc`. It gives a uniform R1 graph of 35 crates on the three target triples |
 
@@ -876,10 +876,11 @@ WrapHeader {                      // 97 bytes
   keeps a store open above its limit. No such step asks the user for the
   passphrase in the middle of use.
 
-  The reference client reads the time since boot, which counts the sleep, at
-  the last action and at each tick. On a platform where it cannot read that
-  time it counts on a monotonic source that stops in a sleep. The client then
-  locks late by the length of each sleep, and never early.
+  The reference client reads `CLOCK_BOOTTIME`, which counts the sleep, at the
+  last action and at each tick. It reads that clock from the system call,
+  because Android denies `/proc/uptime` to an application. A development build
+  for a platform with no such clock counts on a monotonic source that stops in
+  a sleep. That build locks late by the length of each sleep, and never early.
 - **[IMP-140]** A client MUST keep that setting in the store, under the record
   encryption of this section.
 
@@ -1126,7 +1127,7 @@ read flight 1 already drops the copy (Part 6 `WIR-503`).
 | `0x1D` | Notify State | The stored form of each notify queue of Part 8 §8.5.2, under its `RecipientId`. |
 | `0x1E` | Dead Channel | The dead-channel state of each contact, by conversation: whether the channel is dead and since when, the address of the new queue of this device, the week, the credential and the relays of the blob that this device wrote, and the week and the time of the next fetch. A row MAY end with a tail of one byte `0x01` and one `QueueAddress`. That address is the candidate address of the peer of Part 3 rule `NET-190`. Behind the candidate the tail holds one byte that says whether the record of `NET-191` left for it. Then come the time in seconds at which the client first held it, and the week of the blob that gave it. A row with no candidate, and a row of an earlier build, hold no tail. A row of an earlier build that holds a candidate ends behind its `QueueAddress`. It reads as a candidate that took no record, and its time starts at the next check. |
 | `0x1F` | Backup Index | The hash of each row that the last backup object carried, by the table and the surrogate identifier of the row: a delta holds the rows whose hash moved and the rows that left (`IDN-179`). |
-| `0x20` | Backup State | The state of the backup of this device: the schedule and the entries of the root with the credentials of their chunks. A backup carries neither. |
+| `0x20` | Backup State | The state of the backup of this device: the schedule, the entries of the root with the credentials of their chunks, the mark of a root that is due, and the credentials of the chunks that go after that root (Part 4 `IDN-205`). A backup carries none of them. |
 | `0x21` | Device Self | The identity of this device, with the flag of its channels. |
 | `0x22` | Device Roster | The current roster epoch of the set, and under its index each of the 8 epochs before it that Part 7 `DEV-229` keeps for a peer that missed one. |
 | `0x23` | Device Peers | The sync channel of each other device, by its conversation. |
@@ -1137,7 +1138,7 @@ read flight 1 already drops the copy (Part 6 `WIR-503`).
 | `0x28` | Published | Each entry that this device publishes, under its identifier. |
 | `0x29` | Requests | Each contact request that waits for the user, under its identifier. |
 | `0x2A` | Epoch Held | The epoch-key records that a device that does not own the channels read before the roster object that calls for them (`DEV-303`), under the group and the epoch. The owner column names the group. |
-| `0x2B` | Group Records Held | The synced records of a group that this device does not hold yet, by their order of arrival: the subject of the group, then the record (`DEV-299`). |
+| `0x2B` | Group Records Held | The synced records of a group that this device does not hold yet, by their order of arrival: the subject of the group, the order, the deadline or 0, whether the user wrote it, the source device, then the record (`DEV-299`). A row of an earlier build holds the record after the deadline. |
 | `0x2C` | Group State Due | The groups whose state waits to go to the other devices of the set, by their conversation. A row stays until the descriptor went out, thus an app that ends before the upload sends it at its next run. |
 | `0x2D` | Directory Heads | Each head of the log that this device accepted, under its `tree_size` (`DIS-063`): the size, the root, the timestamp, and the time of the acceptance. |
 | `0x2E` | Blocked | Each block of this device: a contact under its conversation, a member under the group and the index. The value is one byte of the kind, and the count of the records that a block of a group discarded. |
@@ -1172,15 +1173,19 @@ read flight 1 already drops the copy (Part 6 `WIR-503`).
 | `0x4B` | Catchup In | The descriptor of each catch-up object that a peer sent, by the conversation of its sync channel. |
 | `0x4C` | Sync Origin | The source device and the causal counter of each message that a peer synced, by the row of the message. |
 | `0x4D` | Held Deletions | Each message that a deletion of another device names after a restore, by its row, with its conversation. It waits for the user (`DEV-118`). |
-| `0x4E` | Rekey Held | The re-key items of `DEV-301` that did not apply yet, under the subject of the group: the time of arrival in seconds, the subject, then the item. The group can come later on the chunk path, and the roster epoch before the re-key on the sync channel. |
+| `0x4E` | Rekey Held | The re-key items of `DEV-301` that did not apply yet, under the subject of the group and the hash of the item: the time of arrival in seconds, the subject, then the item. The group can come later on the chunk path, and the roster epoch before the re-key on the sync channel. |
 | `0x4F` | Failure | The cause of each failed message of this device, under the row of the message: a relay refused it, no path took it, its file did not upload, no replica of the group took it, or the queue of the contact was full (`IMP-074`) |
 | `0x50` | Publish Pending | The copy of each record of a contact that goes to the other devices of the set, written in the commit of the record: its place, as the time of the commit in milliseconds and its index in the batch, the conversation, then the record (`DEV-293`). The publish sends the copies in the order of their places and drops each one. A copy that a crash left goes with the next commit. A row of an earlier build holds no place, and it goes first. |
-| `0x51` | Pairwise Held | Each synced record of a conversation whose identity entry did not come yet, under a random row: the subject, the order of its arrival, its deadline or 0, whether the user wrote it, then the record (`DEV-294`). The entry replays them. |
+| `0x51` | Pairwise Held | Each synced record of a conversation whose identity entry did not come yet, under a random row: the subject, the order of its arrival, its deadline or 0, a byte of flags, the source device, then the record (`DEV-294`). The flag `0x01` says that the user wrote the record. The flag `0x02` says that the row names its source device, and a row of an earlier build does not. The entry replays them. |
 | `0x52` | Sync Inbox | Each record that the sync engine took and the store did not take yet, written in the commit of the engine (`DEV-013`). |
 | `0x53` | Add Seq | The add of each joiner whose admit waits, under the row of the kept record of the add: the row of the join, the joiner, the group, the index, the replicas that returned a `GSEQ` and the `seq` at each, then the descriptor of the snapshot once it uploaded (`GRP-311`, `GRP-424`). |
 | `0x55` | Erase Due | The erase of each object that this device put on the chunk path, until each relay answered its `CDEL` or `CHUNK_LIFE_MAX` of Part 12 passed (`ATT-160`, `ATT-161`). A row of kind `0x01` holds the chunks of one uploaded file, under the row of its message. It holds the kind, the time of the upload in seconds, then the credentials as a row of `0x11` holds them. A second row of one byte `0x00` beside it is its hold. The upload writes the two, and the deletion of the message takes the hold away in the batch that takes the row of `0x11`. Thus the first row is due from then on (`IMP-164`). A message leaves with no erase of its chunks at the end of the history period, at a removal by a moderator, or with its conversation. Such a message takes the two rows along. A hold with no row of `0x11` is such a message, and the client deletes the two rows at the next start with no `CDEL`. A row of kind `0x02` holds one object of a device link of Part 7 `DEV-003`, under its `chunk_id`. It holds the kind, the time of the write, then the credential. It has no hold, and it is due when its link runs no more. No row names a conversation in its owner column. A backup of Part 4 §4.7.2 does not carry this table. The identifier `0x54` names no table. |
 | `0x56` | Forward Policy | The forward policy of each conversation, by the conversation: the `seq` and the flag of the user, then the `seq` and the flag of the other party (Part 7 `DEV-323`). A group holds its one policy in the second place (`DEV-325`). A direction that took no record holds a `seq` of 0. |
 | `0x57` | Pet Avatars | The pet-avatar of each contact, by the conversation: the conversation, then the JPEG of Part 9 rule `DIS-195`. A contact with no picture has no row. |
+| `0x58` | Removed Contacts | Each contact that the user removed, under its conversation: the subject of Part 7 `DEV-226`, then the `RecipientId` of each of its queues (`DEV-340`, `DEV-341`). |
+| `0x59` | Items Held | Each item of mutable state whose conversation this device does not hold yet, under its kind and its key: the time of its arrival in seconds, the kind, the length of the key, the key, then the value (`DEV-366`). |
+| `0x5C` | Group Taken | The mark of each message of a group that this device stored, under the row of the message and the index of its sender: the conversation, then the time in seconds (Part 11 `GRP-445`). The mark stays after the message leaves. The owner column names the group. No backup carries it. The identifiers `0x5A` and `0x5B` name no table. |
+| `0x5D` | Group State In | The state of each group that this device fetches, under the subject of the group: the time of arrival in seconds, the subject, then the descriptor (Part 7 `DEV-363`). |
 
 The stored form of a row is local to one device, and no peer reads it. This
 part gives it no byte layout. **[IMP-130]** A stored object MUST start with a
@@ -1854,6 +1859,6 @@ the platform half.
 
   A client holds `K_rng_harden` in RAM from the unlock to the lock and at no
   other time (`IMP-127`). Thus a locked client, and a client before its first
-  unlock, draws each value from the platform source alone. A locked client
-  runs no network runtime, thus it makes no key of a session and no
-  identifier of a queue in that state.
+  unlock, draws each value from the platform source alone. In that state the
+  watch of Part 8 `NTF-142` makes the keys of its own links and circuits, and
+  the client makes no other key of a session and no identifier of a queue.

@@ -1891,13 +1891,18 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         // record for the next run.
         let mut fault = None;
         for record in groups {
-            match self.apply_synced_group(
-                record.conversation,
-                &record.app,
-                record.expires_in,
-                now_ms,
-                rng,
-            ) {
+            let applied = self
+                .apply_synced_group(
+                    record.conversation,
+                    &record.app,
+                    record.expires_in,
+                    now_ms,
+                    rng,
+                )
+                .and_then(|()| {
+                    self.drop_deleted_group_record(record.conversation, &record.app, now_ms)
+                });
+            match applied {
                 Ok(()) | Err(Error::Malformed | Error::TooLong | Error::NotFound) => {}
                 Err(error) => {
                     fault.get_or_insert(error);
@@ -7176,7 +7181,7 @@ mod tests {
         let events: Vec<Event> = core::iter::from_fn(|| client.next_event()).collect();
         assert!(events.contains(&Event::WakeTable));
         let store = &client.open_ref().unwrap().store;
-        for table in 0..=0x58 {
+        for table in 0..=0x59 {
             let rows = store.list(TableId(table), Some(&conversation.0)).unwrap();
             assert!(rows.is_empty(), "table {table:#04x}");
         }
@@ -7322,7 +7327,7 @@ mod tests {
         assert!(taken <= 4, "{taken} deletion batches");
 
         let store = &client.open_ref().unwrap().store;
-        for table in 0..=0x58 {
+        for table in 0..=0x59 {
             let rows = store.list(TableId(table), Some(&conversation.0)).unwrap();
             assert!(rows.is_empty(), "table {table:#04x}");
         }
@@ -10467,6 +10472,388 @@ mod tests {
         assert_eq!(client.messages(conversation).unwrap().len(), 1);
         let open = client.open_ref().unwrap();
         assert!(open.store.list(super::PENDING, None).unwrap().is_empty());
+    }
+
+    fn own_deletion_record(msg_id: u8, targets: Vec<[u8; 16]>) -> Vec<u8> {
+        record(
+            AppKind::Delete,
+            [msg_id; 16],
+            &delete_body(DeleteScope::OwnDevices, targets),
+        )
+    }
+
+    fn rows_of(client: &TestClient, table: super::TableId) -> usize {
+        let store = &client.open_ref().unwrap().store;
+        store.count(table, None).unwrap()
+    }
+
+    /// Puts one row of a held table, as this build or an earlier one
+    /// wrote it.
+    fn put_held(
+        client: &mut TestClient,
+        table: super::TableId,
+        subject: &[u8; 32],
+        order: u64,
+        tail: &[u8],
+        rng: &mut Rng,
+    ) {
+        let value = [
+            subject.as_slice(),
+            &order.to_be_bytes(),
+            &0u64.to_be_bytes(),
+            tail,
+        ]
+        .concat();
+        let open = client.open_mut().unwrap();
+        let row = open.store.row_id(table, &value);
+        let mut batch = open.store.begin();
+        batch.put(table, row, None, &value, rng).unwrap();
+        batch.commit().unwrap();
+    }
+
+    /// The subject, the identity entry, and the conversation of a contact
+    /// that another device made.
+    fn contact_of_other_device(
+        client: &mut TestClient,
+        salt: [u8; 16],
+    ) -> ([u8; 32], Vec<u8>, ConversationId) {
+        use umbra_core::devset::{
+            roster::{ClaimScope, OwnerClaim},
+            sync::IdentityEntry,
+        };
+
+        let pairwise = client.root_identity().unwrap().pairwise_identity(&salt);
+        let open = client.open_ref().unwrap();
+        let subject = OwnerClaim::subject(
+            &open.device_set_key,
+            ClaimScope::Pairwise,
+            &pairwise.public().to_bytes(),
+        );
+        let entry = IdentityEntry {
+            salt,
+            conversation: [0x5A; 32],
+        };
+        let row = open.store.row_id(super::TableId::CONTACT, &[0x5A; 32]);
+
+        (subject, entry.encode().to_vec(), ConversationId(row))
+    }
+
+    /// DEV-093: a deletion of another device of the user that comes before
+    /// its group message waits for it, from a member and from the user.
+    #[test]
+    fn a_deletion_of_another_device_takes_a_group_message_that_comes_later() {
+        let (mut client, mut rng, _, _) = client_with_contact(335);
+        let group = client
+            .create_group("Team", [[0xA1; 32], [0xB2; 32]], T0 / 1_000, &mut rng)
+            .unwrap();
+        let synced = |app: Vec<u8>, counter: u64| super::sync::Synced {
+            conversation: group,
+            origin: ([7; 16], counter),
+            app,
+            from_user: true,
+            is_group: true,
+            expires_in: 0,
+        };
+        let deletion = synced(own_deletion_record(10, vec![[1; 16], [2; 16]]), 1);
+        client.store_synced(vec![deletion], T0, &mut rng).unwrap();
+
+        // Each replica gives the message of a member, thus the entry stays.
+        for _ in 0..2 {
+            assert!(client
+                .held_group_deletion(group, &[1; 16], 1, T0 + 1)
+                .unwrap());
+        }
+        assert!(!client
+            .held_group_deletion(group, &[3; 16], 0, T0 + 1)
+            .unwrap());
+
+        // DEV-095: an entry above its time counts for nothing.
+        let late = T0 + super::REF_ORPHAN_TTL * 1_000;
+        assert!(!client
+            .held_group_deletion(group, &[1; 16], 0, late)
+            .unwrap());
+
+        // A message of the user comes on the sync channel.
+        let messages = vec![
+            synced(record(AppKind::Text, [2; 16], b"deleted"), 2),
+            synced(record(AppKind::Text, [3; 16], b"kept"), 3),
+        ];
+        client.store_synced(messages, T0 + 2, &mut rng).unwrap();
+        let held = client.messages(group).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(text_of(&client, &held[0]), "kept");
+    }
+
+    /// DEV-294, DEV-126, DEV-119: a deletion of another device that waits
+    /// with its target for the identity entry takes that target, and it
+    /// counts for its device.
+    #[test]
+    fn a_held_deletion_takes_its_target_when_the_identity_entry_comes() {
+        use umbra_core::devset::{
+            engine::SyncEngine,
+            sync::{Origin, AUTHOR_PEER, AUTHOR_USER, ITEM_IDENTITY_ENTRY, SCOPE_PAIRWISE},
+        };
+
+        let (mut client, mut rng, _, _) = client_with_contact(336);
+        let (tablet, _) = link_device(&mut client, &mut rng);
+        let own = client.device_identity().unwrap().unwrap().device_id;
+        let channel = ContactId([0x7C; 32]);
+        let (subject, entry, conversation) = contact_of_other_device(&mut client, [0x21; 16]);
+        let mut engine = SyncEngine::new(tablet, &[own]).unwrap();
+        let mut carried = |inner: &[u8], author: u8, msg_id: u8| {
+            let origin = Origin {
+                scope: SCOPE_PAIRWISE,
+                subject,
+                author,
+            };
+            let published = engine.publish(inner, origin, [msg_id; 16], 0, 20).unwrap();
+            (
+                channel,
+                record(AppKind::DeviceSet, [msg_id; 16], &published.body),
+            )
+        };
+        let received = [
+            carried(
+                &record(AppKind::Text, [1; 16], b"deleted"),
+                AUTHOR_PEER,
+                0x31,
+            ),
+            carried(
+                &own_deletion_record(10, vec![[1; 16], [3; 16]]),
+                AUTHOR_USER,
+                0x32,
+            ),
+            carried(&record(AppKind::Text, [2; 16], b"kept"), AUTHOR_PEER, 0x33),
+            carried(
+                &record(AppKind::Text, [3; 16], b"deleted"),
+                AUTHOR_PEER,
+                0x34,
+            ),
+        ];
+        client.commit_network(&[], &received, T0, &mut rng).unwrap();
+        assert_eq!(rows_of(&client, super::sync::PAIRWISE_HELD), 4);
+
+        let item = engine
+            .publish_mutable(ITEM_IDENTITY_ENTRY, &subject, &entry, [0x35; 16], 20)
+            .unwrap();
+        let item = record(AppKind::DeviceSet, [0x35; 16], &item.body);
+        client
+            .commit_network(&[], &[(channel, item)], T0, &mut rng)
+            .unwrap();
+        let held = client.messages(conversation).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(text_of(&client, &held[0]), "kept");
+        assert_eq!(client.deletions_from(&tablet).unwrap(), 1);
+        assert_eq!(rows_of(&client, super::sync::PAIRWISE_HELD), 0);
+    }
+
+    /// A held row of an earlier build names no source device. It still
+    /// reads, and its deletion applies.
+    #[test]
+    fn a_held_row_of_an_earlier_build_still_applies() {
+        use super::{group_sync::GROUP_RECORDS_HELD, sync::PAIRWISE_HELD};
+
+        let (mut client, mut rng, _, conversation) = client_with_contact(337);
+        let group = client
+            .create_group("Team", [[0xA1; 32], [0xB2; 32]], T0 / 1_000, &mut rng)
+            .unwrap();
+        let text = |id: u8, body: &[u8]| record(AppKind::Text, [id; 16], body);
+        let order = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+
+        // The pairwise form of an earlier build has a byte for the author
+        // alone, and its group form has none.
+        let subject = client.subject_of(conversation).unwrap().unwrap();
+        let rows = [
+            [&[1], own_deletion_record(10, vec![[1; 16]]).as_slice()].concat(),
+            [&[0], text(1, b"deleted").as_slice()].concat(),
+            [&[0], text(2, b"kept").as_slice()].concat(),
+        ];
+        for (at, tail) in (0u64..).zip(&rows) {
+            put_held(
+                &mut client,
+                PAIRWISE_HELD,
+                &subject,
+                order + at,
+                tail,
+                &mut rng,
+            );
+        }
+
+        let subject = client.subject_of(group).unwrap().unwrap();
+        let new_form = [[1].as_slice(), &[7; 16], &text(3, b"deleted")].concat();
+        let rows = [
+            own_deletion_record(11, vec![[1; 16], [3; 16]]),
+            text(1, b"deleted"),
+            text(2, b"kept"),
+            new_form,
+        ];
+        for (at, tail) in (0u64..).zip(&rows) {
+            put_held(
+                &mut client,
+                GROUP_RECORDS_HELD,
+                &subject,
+                order + at,
+                tail,
+                &mut rng,
+            );
+        }
+
+        client.replay_held_pairwise(&mut rng).unwrap();
+        for held in [conversation, group] {
+            let messages = client.messages(held).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(text_of(&client, &messages[0]), "kept");
+        }
+        assert_eq!(rows_of(&client, PAIRWISE_HELD), 0);
+        assert_eq!(rows_of(&client, GROUP_RECORDS_HELD), 0);
+    }
+
+    /// DEV-366: an item that comes before the entry of its conversation
+    /// waits for it. The newest item of one kind holds, and a removal of the
+    /// contact drops each one.
+    #[test]
+    fn an_item_that_comes_before_its_conversation_applies_with_it() {
+        use super::{alerts, drafts, pins, sync::ITEMS_HELD};
+        use umbra_core::devset::{
+            engine::SyncEngine,
+            sync::{ITEM_BLOCK, ITEM_CONTACT_NAME, ITEM_CONTACT_REMOVED, ITEM_IDENTITY_ENTRY},
+        };
+
+        let (mut client, mut rng, _, _) = client_with_contact(338);
+        let (tablet, _) = link_device(&mut client, &mut rng);
+        let own = client.device_identity().unwrap().unwrap().device_id;
+        let channel = ContactId([0x7C; 32]);
+        let (subject, entry, conversation) = contact_of_other_device(&mut client, [0x22; 16]);
+        let mut engine = SyncEngine::new(tablet, &[own]).unwrap();
+        let mut msg_id = 0x40;
+        let mut item = |kind: u8, subject: &[u8; 32], value: &[u8]| {
+            msg_id += 1;
+            let item = engine
+                .publish_mutable(kind, subject, value, [msg_id; 16], 20)
+                .unwrap();
+            (
+                channel,
+                record(AppKind::DeviceSet, [msg_id; 16], &item.body),
+            )
+        };
+        let early = [
+            item(ITEM_CONTACT_NAME, &subject, b"Ada"),
+            item(alerts::ITEM_ALERT, &subject, &[super::ALERT_NONE]),
+            item(pins::ITEM_FLAGS, &subject, &[1]),
+            item(pins::ITEM_FLAGS, &subject, &[0]),
+            item(drafts::ITEM_DRAFT, &subject, b"first draft"),
+            item(super::ITEM_READ_MARKER, &subject, &77u64.to_be_bytes()),
+            item(ITEM_BLOCK, &subject, &[1]),
+        ];
+        client.commit_network(&[], &early, T0, &mut rng).unwrap();
+        assert_eq!(rows_of(&client, ITEMS_HELD), 6);
+
+        // An item of the batch of the entry is newer than the one that
+        // waited.
+        let received = [
+            item(ITEM_IDENTITY_ENTRY, &subject, &entry),
+            item(drafts::ITEM_DRAFT, &subject, b"second draft"),
+        ];
+        client.commit_network(&[], &received, T0, &mut rng).unwrap();
+        assert_eq!(
+            client.conversation_meta(conversation).unwrap(),
+            (77, "Ada".to_owned())
+        );
+        assert_eq!(
+            client.alert_setting(conversation).unwrap(),
+            super::ALERT_NONE
+        );
+        assert!(!client.is_pinned(conversation).unwrap());
+        assert!(client.is_blocked(conversation).unwrap());
+        let draft = client.draft(conversation).unwrap();
+        assert_eq!(String::from_utf16(&draft).unwrap(), "second draft");
+        assert_eq!(rows_of(&client, ITEMS_HELD), 0);
+
+        // DEV-341: the removal of a contact that this device never held.
+        let removed = [0x66; 32];
+        let received = [item(pins::ITEM_FLAGS, &removed, &[1])];
+        client.commit_network(&[], &received, T0, &mut rng).unwrap();
+        assert_eq!(rows_of(&client, ITEMS_HELD), 1);
+        let received = [
+            item(ITEM_CONTACT_REMOVED, &removed, &[1]),
+            item(alerts::ITEM_ALERT, &removed, &[super::ALERT_NONE]),
+        ];
+        client.commit_network(&[], &received, T0, &mut rng).unwrap();
+        assert_eq!(rows_of(&client, ITEMS_HELD), 0);
+        client.audit().unwrap();
+    }
+
+    /// DEV-366: an item of a group waits for the state of the group.
+    #[test]
+    fn an_item_that_comes_before_its_group_applies_with_its_state() {
+        use super::{pins::ITEM_FLAGS, sync::ITEMS_HELD};
+        use umbra_core::devset::engine::SyncEngine;
+
+        let (mut client, mut rng, _, _) = client_with_contact(339);
+        let (tablet, _) = link_device(&mut client, &mut rng);
+        let own = client.device_identity().unwrap().unwrap().device_id;
+        let group = client
+            .create_group("Team", [[0xA1; 32], [0xB2; 32]], T0 / 1_000, &mut rng)
+            .unwrap();
+        let subject = client.subject_of(group).unwrap().unwrap();
+        let state = client.group_state_object(group, T0 / 1_000).unwrap();
+
+        // The device lacks the group again.
+        let open = client.open_mut().unwrap();
+        let mut batch = open.store.begin();
+        batch.delete(super::groups::GROUP, group.0);
+        batch.commit().unwrap();
+        client.subjects.clear();
+
+        let mut engine = SyncEngine::new(tablet, &[own]).unwrap();
+        let item = engine
+            .publish_mutable(ITEM_FLAGS, &subject, &[1], [0x51; 16], 20)
+            .unwrap();
+        let item = record(AppKind::DeviceSet, [0x51; 16], &item.body);
+        client
+            .commit_network(&[], &[(ContactId([0x7C; 32]), item)], T0, &mut rng)
+            .unwrap();
+        assert_eq!(rows_of(&client, ITEMS_HELD), 1);
+        assert!(!client.is_pinned(group).unwrap());
+
+        client
+            .apply_group_state(&subject, &state, &mut rng)
+            .unwrap();
+        assert!(client.is_pinned(group).unwrap());
+        assert_eq!(rows_of(&client, ITEMS_HELD), 0);
+    }
+
+    /// DEV-013: the inbox gives its records in the order of their source,
+    /// and not in the order of their rows.
+    #[test]
+    fn the_sync_inbox_gives_its_records_in_their_order() {
+        let (mut client, mut rng, _, conversation) = client_with_contact(340);
+        for counter in (1..=8u8).rev() {
+            let synced = super::sync::Synced {
+                conversation,
+                origin: ([7; 16], u64::from(counter)),
+                app: record(AppKind::Text, [counter; 16], &[b'0' + counter]),
+                from_user: false,
+                is_group: false,
+                expires_in: 0,
+            };
+            put_in_inbox(&mut client, &synced, &mut rng);
+        }
+
+        client.replay_sync_inbox(T0, &mut rng).unwrap();
+        let shown: String = client
+            .messages(conversation)
+            .unwrap()
+            .iter()
+            .map(|message| text_of(&client, message))
+            .collect();
+        assert_eq!(shown, "12345678");
     }
 
     /// DEV-099: a deletion takes each copy of the record that waits for

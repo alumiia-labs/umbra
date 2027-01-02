@@ -489,10 +489,16 @@ fn take_input(
 
             node.dialed(link, relay_id, session_id, secret, unix_now(), rng)
         }
-        Input::Capsule { link, bytes } => match links.adopted.name_of(link) {
-            Some(link) => node.on_capsule(link, &bytes, unix_now(), rng),
-            None => Vec::new(),
-        },
+        // NET-331, NET-332: a link that the node closed has no writer, and its
+        // connection reads on until its last write ends. The node forgot the
+        // budgets of that link, thus a capsule of it must not open it again.
+        Input::Capsule { link, bytes } => {
+            let name = links.adopted.name_of(link);
+            match name.filter(|name| links.writers.contains_key(name)) {
+                Some(link) => node.on_capsule(link, &bytes, unix_now(), rng),
+                None => Vec::new(),
+            }
+        }
         Input::Closed { link } => match links.adopted.closed(link) {
             Some(link) => {
                 links.writers.remove(&link);
@@ -544,13 +550,17 @@ fn take_input(
     Some(outputs)
 }
 
-/// Whether `outputs` move a session to another connection. The node task
-/// reads the next input under that move, thus such an input ends a group of
-/// inputs (`WIR-241`).
-fn moves_session(outputs: &[Output]) -> bool {
-    outputs
-        .iter()
-        .any(|output| matches!(output, Output::Adopt { .. }))
+/// Whether `outputs` change what the next input of a connection means: they
+/// move a session to another connection (`WIR-241`), or they close a link
+/// whose connection still reads. Such outputs end a group of inputs. The
+/// close of a connection that ended already has no writer here, and it ends
+/// no group.
+fn ends_group(outputs: &[Output], links: &Links) -> bool {
+    outputs.iter().any(|output| match output {
+        Output::Adopt { .. } => true,
+        Output::Close { link } => links.writers.contains_key(link),
+        _ => false,
+    })
 }
 
 /// Hands each output of the node to its link or to the process around it,
@@ -740,11 +750,12 @@ pub async fn run_node(
         };
 
         // NET-298: each input that waits joins this commit, and the outputs
-        // of the group leave after it in their order. A move of a session
-        // ends the group, because the next input reads under that move.
+        // of the group leave after it in their order. A move of a session or
+        // the close of a link ends the group, because the next input reads
+        // under it.
         let mut taken = 1;
-        let mut moved = moves_session(&outputs);
-        while !stops && !moved && taken < INPUTS_PER_COMMIT {
+        let mut is_ended = ends_group(&outputs, &links);
+        while !stops && !is_ended && taken < INPUTS_PER_COMMIT {
             let Ok(input) = inputs.try_recv() else {
                 break;
             };
@@ -752,7 +763,7 @@ pub async fn run_node(
             taken = taken.saturating_add(1);
             match take_input(&mut node, &mut links, input, &mut rng) {
                 Some(more) => {
-                    moved = moves_session(&more);
+                    is_ended = ends_group(&more, &links);
                     outputs.extend(more);
                 }
                 None => stops = true,
@@ -2336,7 +2347,7 @@ pub async fn accept_loop(
             let serve = serve_connection_until(
                 stream,
                 this_link,
-                node,
+                node.clone(),
                 carried,
                 deadline,
                 Some(source),
@@ -2360,6 +2371,9 @@ pub async fn accept_loop(
 
                 drop(until_open);
                 let Some(taken) = Place::take(&per_ip, source, limits.per_ip_max) else {
+                    // The connection drops before its last step, thus the
+                    // node learns of the close here.
+                    let _ = node.send(Input::Closed { link: this_link }).await;
                     return;
                 };
                 place = Some(taken);
@@ -3338,8 +3352,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_burst_of_inputs_takes_one_commit() {
+    /// A queue relay with one queue, and `count` capsules that each deposit
+    /// one digest into it with no session (`WIR-526`). Each deposit stores a
+    /// record.
+    fn deposit_bench(count: u8) -> (RelayNode, Vec<Vec<u8>>) {
         use umbra_core::{notify::digest::NotifyDigest, session::channel::Outbound as Sealing};
         use umbra_crypto::{
             handshake::nk::RelayStatic,
@@ -3353,11 +3369,7 @@ mod tests {
             queue::L6Kind,
         };
 
-        const BURST: u8 = 16;
         let now = unix_now();
-
-        // The relay holds one queue, and a digest of another relay goes
-        // into it with no session (`WIR-526`). Each deposit stores a record.
         let qs = StaticSecret::from([0x51; 32]);
         let keys = QueueKeys {
             recipient_id: [0x52; 32],
@@ -3400,9 +3412,8 @@ mod tests {
             qe: Secret::new([0x55; 32]),
         };
 
-        // The burst waits in the channel before the node task reads it.
-        let (inputs, node_inputs) = mpsc::channel(64);
-        for index in 0..BURST {
+        let mut capsules = Vec::new();
+        for index in 0..count {
             let mut inner = [0u8; 34];
             let used = NotifyDigest {
                 id: [0x56; 32],
@@ -3419,10 +3430,28 @@ mod tests {
             let mut bytes = vec![0u8; capsule::HEADER_LEN + encoded.len()];
             let used = capsule::encode(CapsuleType::Deposit, &encoded, &mut bytes).unwrap();
             bytes.truncate(used);
-            inputs
-                .send(Input::Capsule { link: 4, bytes })
-                .await
-                .unwrap();
+            capsules.push(bytes);
+        }
+
+        (node, capsules)
+    }
+
+    fn opened(link: LinkId) -> Input {
+        let (writer, _, _) = LinkWriter::new(RELAY_LINK_BACKLOG);
+        Input::Opened {
+            link,
+            writer,
+            source: None,
+        }
+    }
+
+    /// Gives `burst` to `node` in one channel that is full before the node
+    /// task reads it. The result is the count of the records of the queue of
+    /// [`deposit_bench`] and the count of the commits.
+    async fn run_burst(node: RelayNode, burst: Vec<Input>) -> (usize, usize) {
+        let (inputs, node_inputs) = mpsc::channel(INPUTS_PER_COMMIT);
+        for input in burst {
+            inputs.try_send(input).ok().unwrap();
         }
         drop(inputs);
 
@@ -3432,10 +3461,57 @@ mod tests {
         let (requests, _requests) = mpsc::unbounded_channel();
         run_node(node, node_inputs, requests, 1_000, Box::new(store)).await;
 
+        let records = held
+            .lock()
+            .unwrap()
+            .queues
+            .get(&[0x52; 32])
+            .map_or(0, |queue| queue.records.len());
+        (records, commits.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_inputs_takes_one_commit() {
+        const BURST: u8 = 16;
+        let (node, capsules) = deposit_bench(BURST);
+
+        // Each deposit comes on a connection of its own, which ends at once.
+        let mut burst = Vec::new();
+        for (link, bytes) in (4..).zip(capsules) {
+            burst.push(opened(link));
+            burst.push(Input::Capsule { link, bytes });
+            burst.push(Input::Closed { link });
+        }
+
         // NET-298: the records of the burst are durable, and one sync of
         // the disk took them all. Before this, each deposit took its own.
-        let records = held.lock().unwrap().queues[&[0x52; 32]].records.len();
-        assert_eq!(records, usize::from(BURST));
-        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        assert_eq!(run_burst(node, burst).await, (usize::from(BURST), 1));
+    }
+
+    #[tokio::test]
+    async fn a_link_that_the_node_closed_gives_the_node_nothing_more() {
+        let (node, capsules) = deposit_bench(2);
+        let [first, second] = <[_; 2]>::try_from(capsules).unwrap();
+
+        // NET-332: the second capsule does not parse, thus the node closes
+        // the link and forgets its budgets. The capsule after it waited in
+        // the channel. Before this, the node served it with new budgets.
+        let burst = vec![
+            opened(4),
+            Input::Capsule {
+                link: 4,
+                bytes: first,
+            },
+            Input::Capsule {
+                link: 4,
+                bytes: vec![0xFF],
+            },
+            Input::Capsule {
+                link: 4,
+                bytes: second,
+            },
+            Input::Closed { link: 4 },
+        ];
+        assert_eq!(run_burst(node, burst).await.0, 1);
     }
 }

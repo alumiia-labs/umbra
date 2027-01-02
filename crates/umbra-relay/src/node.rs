@@ -951,7 +951,9 @@ pub struct RelayNode {
     measure_attempts: BTreeMap<Holder, Attempts>,
     /// The address of each link, as the runtime cut it.
     sources: BTreeMap<LinkId, [u8; 16]>,
-    /// The links of each address of `sources` (`NET-377`).
+    /// The links of each address of `sources` that have a connection
+    /// (`NET-377`). A parked session holds no backlog, and one address can
+    /// park thousands of them. Each cell for the address reads this set.
     links_of: BTreeMap<[u8; 16], BTreeSet<LinkId>>,
     /// The loop chains of this relay (`NET-069`).
     loops: Loops,
@@ -2299,6 +2301,11 @@ impl RelayNode {
                     link,
                     as_link: target,
                 });
+
+                if let Some(source) = self.sources.get(&target) {
+                    self.links_of.entry(*source).or_default().insert(target);
+                }
+
                 // WIR-543: each circuit that ended while no connection
                 // held the session.
                 for circ_id in self.parked.remove(&target).unwrap_or_default() {
@@ -2518,13 +2525,20 @@ impl RelayNode {
 
     /// Forgets the address of `link`.
     fn forget_source(&mut self, link: LinkId) {
-        let Some(source) = self.sources.remove(&link) else {
+        self.unlist_source(link);
+        self.sources.remove(&link);
+    }
+
+    /// Takes `link` out of the links of its address, and keeps its address
+    /// for a resume.
+    fn unlist_source(&mut self, link: LinkId) {
+        let Some(source) = self.sources.get(&link) else {
             return;
         };
-        if let Some(links) = self.links_of.get_mut(&source) {
+        if let Some(links) = self.links_of.get_mut(source) {
             links.remove(&link);
             if links.is_empty() {
-                self.links_of.remove(&source);
+                self.links_of.remove(source);
             }
         }
     }
@@ -3289,6 +3303,7 @@ impl RelayNode {
     pub fn link_closed(&mut self, link: LinkId, now: u64) -> Vec<Output> {
         // The connection of a session that its client paused.
         if self.parked.contains_key(&link) {
+            self.unlist_source(link);
             return Vec::new();
         }
 
@@ -3297,6 +3312,7 @@ impl RelayNode {
         match self.links.get_mut(&link) {
             Some(Framing::Accepted(framing)) if parks => {
                 framing.connection_lost(now);
+                self.unlist_source(link);
                 self.park(link, now)
             }
             _ => self.drop_link(link, now),

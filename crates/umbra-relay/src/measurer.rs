@@ -20,6 +20,7 @@ use umbra_core::directory::{
 };
 use umbra_crypto::{
     handshake::nk::RelayStatic,
+    hash::sha3_256,
     rand_core::{TryCryptoRng, TryRng},
     secret::Secret,
     sign::SigningKey,
@@ -176,11 +177,74 @@ fn bits_of_cells(cells: u64) -> u64 {
         .saturating_mul(8)
 }
 
+/// The bytes of the mark in the content of an echo cell.
+const MARK_LEN: usize = 16;
+/// The content of an echo cell: its number and its mark.
+const MARKED_LEN: usize = 8 + MARK_LEN;
+
+/// The contents of the echo cells of one connection (`REL-236`). The relay
+/// holds the hop keys, thus the check of the layer alone would count a cell
+/// that the relay made. The mark is a keyed hash of the number, thus the
+/// measurer holds no list of the cells in flight.
+struct Marks {
+    secret: Secret<32>,
+    /// The number of the last cell that left.
+    sent: u64,
+    /// The number of the last echo that counted.
+    seen: u64,
+}
+
+impl Marks {
+    fn new(secret: Secret<32>) -> Self {
+        Marks {
+            secret,
+            sent: 0,
+            seen: 0,
+        }
+    }
+
+    fn content_of(&self, number: u64) -> [u8; MARKED_LEN] {
+        let number = number.to_be_bytes();
+        let mark = sha3_256(&[b"umbra/echo", self.secret.expose(), &number]);
+
+        let mut content = [0u8; MARKED_LEN];
+        for (slot, byte) in content.iter_mut().zip(number.iter().chain(&mark)) {
+            *slot = *byte;
+        }
+        content
+    }
+
+    /// The content of the next cell.
+    fn next(&mut self) -> [u8; MARKED_LEN] {
+        self.sent = self.sent.saturating_add(1);
+        self.content_of(self.sent)
+    }
+
+    /// Whether `content` is of a cell that left and that has no echo yet.
+    /// One link keeps the order of its cells, thus a number at or below the
+    /// last one is a repeat.
+    fn take(&mut self, content: &[u8]) -> bool {
+        let Some(number) = content.first_chunk::<8>().copied() else {
+            return false;
+        };
+        let number = u64::from_be_bytes(number);
+
+        let is_open = number > self.seen && number <= self.sent;
+        if !is_open || content != self.content_of(number) {
+            return false;
+        }
+
+        self.seen = number;
+        true
+    }
+}
+
 /// The link session and the circuit of one connection with an open
 /// measurement session on it.
 struct Socket {
     link: ClientLink,
     circuit: MeasureCircuit,
+    marks: Marks,
 }
 
 /// One connection: its session, and its two halves.
@@ -199,7 +263,14 @@ impl Socket {
         Some(capsule)
     }
 
-    /// Whether a capsule of the relay is an echo of this circuit. An echo
+    /// The capsule of the next echo cell.
+    fn echo_cell(&mut self) -> Option<Vec<u8>> {
+        let content = self.marks.next();
+        self.frame(CellCommand::MeasEcho, Bucket::B0, &content)
+    }
+
+    /// Whether a capsule of the relay is the echo of a cell of this circuit
+    /// that had none yet (`REL-236`). An echo
     /// that follows a dropped one fails the check of its layer one time,
     /// and the layer then holds the chaining value again.
     fn is_echo(&mut self, bytes: &[u8]) -> bool {
@@ -220,8 +291,14 @@ impl Socket {
         }
 
         let mut body = parsed.body.to_vec();
-        self.circuit.open(parsed.tag, &mut body).is_ok()
-            && matches!(unpad_body(&body), Ok((CellCommand::MeasEcho, _)))
+        if self.circuit.open(parsed.tag, &mut body).is_err() {
+            return false;
+        }
+
+        match unpad_body(&body) {
+            Ok((CellCommand::MeasEcho, content)) => self.marks.take(content),
+            _ => false,
+        }
     }
 }
 
@@ -235,7 +312,7 @@ async fn open_socket(
     tls: Arc<rustls::ClientConfig>,
 ) -> Result<Opened, MeasureError> {
     let mut rng = OsRng;
-    let mut draw = [0u8; 16 + 4 + 8 + 32 + 16];
+    let mut draw = [0u8; 16 + 4 + 8 + 32 + 16 + 32];
     rng.try_fill_bytes(&mut draw)
         .map_err(|_| MeasureError::Local)?;
 
@@ -245,6 +322,7 @@ async fn open_socket(
     let session_id: [u8; 8] = take(20, 8).try_into().map_err(|_| MeasureError::Local)?;
     let secret: [u8; 32] = take(28, 32).try_into().map_err(|_| MeasureError::Local)?;
     let circ_id: [u8; 16] = take(60, 16).try_into().map_err(|_| MeasureError::Local)?;
+    let mark_secret: [u8; 32] = take(76, 32).try_into().map_err(|_| MeasureError::Local)?;
 
     let wait = Duration::from_secs(CIRCUIT_BUILD_TIMEOUT);
     let mut tcp = tokio::time::timeout(wait, TcpLink::connect(&target.dial, tls, ws_key, mask))
@@ -309,16 +387,18 @@ async fn open_socket(
         .map_err(|_| MeasureError::Local)?;
 
     let (mut reader, mut writer) = tcp.split();
-    let mut socket = Socket { link, circuit };
+    let mut socket = Socket {
+        link,
+        circuit,
+        marks: Marks::new(Secret::new(mark_secret)),
+    };
 
     let open = socket
         .frame(CellCommand::MeasOpen, Bucket::B3, &content)
         .ok_or(MeasureError::Local)?;
     // The echo of one cell shows the open session: the relay answers the
     // `MEAS_OPEN` itself with nothing.
-    let first = socket
-        .frame(CellCommand::MeasEcho, Bucket::B0, &[0u8; 8])
-        .ok_or(MeasureError::Local)?;
+    let first = socket.echo_cell().ok_or(MeasureError::Local)?;
     // `send_all` has no time bound of its own, and a relay that reads
     // nothing would hold this write.
     tokio::time::timeout(wait, writer.send_all(&[open, first]))
@@ -391,7 +471,6 @@ async fn run_socket(
 
     tokio::time::sleep_until(start.into()).await;
     let mut pace = tokio::time::interval(PACE);
-    let mut counter = 0u64;
 
     loop {
         let now = Instant::now();
@@ -412,10 +491,7 @@ async fn run_socket(
 
                 let mut batch = Vec::with_capacity(owed as usize);
                 for _ in 0..owed {
-                    counter = counter.wrapping_add(1);
-                    let Some(capsule) =
-                        socket.frame(CellCommand::MeasEcho, Bucket::B0, &counter.to_be_bytes())
-                    else {
+                    let Some(capsule) = socket.echo_cell() else {
                         break;
                     };
                     batch.push(capsule);
@@ -642,6 +718,32 @@ mod tests {
             family_id: [family; 32],
             capacity_class: 1,
         }
+    }
+
+    #[test]
+    fn an_echo_counts_one_time_and_for_a_sent_cell_alone() {
+        let mut marks = Marks::new(Secret::new([7; 32]));
+        let sent: Vec<_> = (0..4).map(|_| marks.next()).collect();
+
+        // REL-236: the relay makes the content of a cell that it did not
+        // read: the number alone, and the number with another mark.
+        assert!(!marks.take(&1u64.to_be_bytes()));
+        assert!(!marks.take(&[0; MARKED_LEN]));
+        let mut forged = sent[0];
+        forged[MARKED_LEN - 1] ^= 1;
+        assert!(!marks.take(&forged));
+        assert!(!marks.take(&[sent[0].as_slice(), &[0]].concat()));
+
+        // One echo for each cell, and a dropped echo stops no later one.
+        assert!(marks.take(&sent[0]));
+        assert!(!marks.take(&sent[0]));
+        assert!(marks.take(&sent[2]));
+        assert!(!marks.take(&sent[1]));
+
+        // A cell that did not leave has no echo.
+        let unsent = marks.content_of(5);
+        assert!(!marks.take(&unsent));
+        assert!(marks.take(&sent[3]));
     }
 
     #[test]

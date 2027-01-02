@@ -44,7 +44,7 @@ use super::{
     receive::{Context, Outcome, Receiver},
     roster::{Applied, Member, Roster, Trigger, STORED_VERSION},
     send::{send_slot, PairCache, Sender},
-    slot_of, GROUP_REPLICAS, GROUP_ROSTER_WAIT,
+    slot_of, GKEY_HOLD, GROUP_REPLICAS, GROUP_ROSTER_WAIT,
 };
 use crate::Error;
 
@@ -2375,9 +2375,25 @@ impl Group {
     /// The epoch that this member lacks: a record of a later epoch waits,
     /// and no epoch-key record of it opened here (§11.4.3, `GRP-289`).
     pub fn lacks_epoch(&self) -> Option<u32> {
+        self.epoch_to_ask(0)
+    }
+
+    /// The epoch that the request number `turn` of this member names
+    /// (`GRP-449`). The requests take each epoch of the held records in
+    /// turn, thus a false record hides no epoch that this member lacks.
+    pub fn epoch_to_ask(&self, turn: usize) -> Option<u32> {
+        let lacked = self.receiver.lacked_epochs(self.epochs.epoch());
+        let place = turn.checked_rem(lacked.len())?;
+        lacked.get(place).copied()
+    }
+
+    /// Whether this member waits for the key of a later epoch before it
+    /// sends a `GKEY` (`GRP-450`). The record that names that epoch opened
+    /// under no key, thus the wait ends after `GKEY_HOLD`.
+    pub fn awaits_epoch(&self, now: u64) -> bool {
         self.receiver
-            .newest_held_epoch()
-            .filter(|epoch| *epoch > self.epochs.epoch())
+            .lacks_since(self.epochs.epoch())
+            .is_some_and(|since| now.saturating_sub(since) < GKEY_HOLD)
     }
 
     /// Whether this member may answer a `KeyRequest` of scope `0x02` from
@@ -3809,6 +3825,162 @@ mod tests {
             Outcome::Content { .. }
         ));
         assert_eq!(member.epoch_rotator(), Some(0));
+    }
+
+    /// The content record `bytes`, opened and sealed again under another
+    /// key with each other field as it was.
+    fn seal_again(
+        bytes: &[u8],
+        group_id: &[u8; 32],
+        from: &Secret<32>,
+        to: &Secret<32>,
+    ) -> Vec<u8> {
+        use umbra_wire::group::record::{open_content, seal_content, ContentPlain};
+
+        let bucket = BUCKETS
+            .into_iter()
+            .find(|bucket| bucket.group_record() == bytes.len())
+            .unwrap();
+        let record = parse_record(bytes);
+        let mut plain = alloc::vec![0u8; record.body.len()];
+        let n = open_content(&record, from, group_id, &mut plain).unwrap();
+        let plain = ContentPlain::parse(&plain[..n], |_| Some(3)).unwrap();
+
+        let mut out = alloc::vec![0u8; bytes.len()];
+        seal_content(
+            &plain,
+            to,
+            record.nonce,
+            group_id,
+            record.epoch,
+            record.slot,
+            bucket,
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_record_of_a_third_member_sealed_again_under_a_rival_secret_proves_no_holder() {
+        let now = 1_700_000_000;
+        let (mut creator, mut member, mut third) = trio_with_a_trigger(now);
+        let mut rng = Rng(74);
+        let rotation = creator.rotate(now, &mut rng).unwrap();
+        install(&mut member, &rotation, now).unwrap();
+        install(&mut third, &rotation, now).unwrap();
+        let genuine = member.post(&text("genuine"), now, &mut rng).unwrap();
+
+        // The third member makes a rival secret for the creator alone. It
+        // opens the record of the member, and it seals it again.
+        let rival = forged_rotation(&third, rotation.epoch, now, &mut rng);
+        let record = parse_record(&rival);
+        creator
+            .install_epoch_key(record.epoch, record.slot, record.body, now)
+            .unwrap();
+        let slot = parse_record(&genuine).slot;
+        let keys = creator
+            .epochs
+            .record_keys(rotation.epoch, slot, now)
+            .unwrap();
+        let held = keys.iter().find(|key| !key.alternate).unwrap();
+        let other = keys.iter().find(|key| key.alternate).unwrap();
+        let group_id = *creator.group_id();
+        let moved = seal_again(&genuine, &group_id, &held.key, &other.key);
+
+        // GRP-447: the tag of the member holds under the first secret alone,
+        // thus the creator counts no second holder of the rival.
+        assert_eq!(creator.receive(&moved, now), Err(Error::Unverified));
+        assert_eq!(creator.epoch_rotator(), Some(0));
+        assert!(matches!(
+            creator.receive(&genuine, now).unwrap(),
+            Outcome::Content { .. }
+        ));
+        assert_eq!(creator.epoch_rotator(), Some(0));
+    }
+
+    #[test]
+    fn a_supplied_secret_gives_its_place_back_and_a_copy_moves_no_send_key() {
+        let now = 1_700_000_000;
+        let (mut creator, mut member, mut third) = trio_with_a_trigger(now);
+        let mut rng = Rng(76);
+        let low = creator.rotate(now, &mut rng).unwrap();
+        install(&mut third, &low, now).unwrap();
+        let supply = creator.key_supply(1, &mut rng).unwrap();
+
+        // The member holds the secret of index 2, and a supply gives it the
+        // one of the creator.
+        let high = forged_rotation(&third, low.epoch, now, &mut rng);
+        for (group, bytes) in [(&mut member, &high), (&mut creator, &high)] {
+            let record = parse_record(bytes);
+            group
+                .install_epoch_key(record.epoch, record.slot, record.body, now)
+                .unwrap();
+        }
+        let record = parse_record(&supply);
+        member
+            .install_epoch_key(record.epoch, record.slot, record.body, now)
+            .unwrap();
+        assert_eq!(member.epoch_rotator(), Some(2));
+
+        // The creator moves to the secret of index 2 and writes under it.
+        let own = member.post(&text("own"), now, &mut rng).unwrap();
+        creator.receive(&own, now).unwrap();
+        assert_eq!(creator.epoch_rotator(), Some(2));
+        let under_high = creator.post(&text("high"), now, &mut rng).unwrap();
+
+        // GRP-273: a record of the third member moves the member to the
+        // supplied secret, and a record of the creator moves it back.
+        let under_low = third.post(&text("low"), now, &mut rng).unwrap();
+        member.receive(&under_low, now).unwrap();
+        assert_eq!(member.epoch_rotator(), Some(0));
+        member.receive(&under_high, now).unwrap();
+        assert_eq!(member.epoch_rotator(), Some(2));
+        let again = third.post(&text("low again"), now, &mut rng).unwrap();
+        member.receive(&again, now).unwrap();
+        assert_eq!(member.epoch_rotator(), Some(0));
+
+        // The copy of the other replica tells nothing new.
+        assert!(matches!(
+            member.receive(&under_high, now).unwrap(),
+            Outcome::Content { repeated: true, .. }
+        ));
+        assert_eq!(member.epoch_rotator(), Some(0));
+    }
+
+    #[test]
+    fn a_false_record_hides_no_epoch_and_holds_no_gkey_past_the_bound() {
+        let now = 1_700_000_000;
+        let (mut creator, mut member, mut third) = trio_with_a_trigger(now);
+        let mut rng = Rng(77);
+        let rotation = creator.rotate(now, &mut rng).unwrap();
+        install(&mut third, &rotation, now).unwrap();
+        let genuine = third.post(&text("genuine"), now, &mut rng).unwrap();
+
+        // A party with the write key alone names an epoch that no member
+        // holds.
+        let mut forged = genuine.clone();
+        let at = genuine
+            .windows(4)
+            .position(|bytes| bytes == rotation.epoch.to_be_bytes())
+            .unwrap();
+        forged[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(parse_record(&forged).epoch, u32::MAX);
+        let _ = member.receive(&forged, now);
+        assert!(member.awaits_epoch(now));
+        let _ = member.receive(&genuine, now + 1);
+
+        // GRP-449: the requests take both epochs in turn.
+        assert_eq!(member.epoch_to_ask(0), Some(rotation.epoch));
+        assert_eq!(member.epoch_to_ask(1), Some(u32::MAX));
+        assert_eq!(member.epoch_to_ask(2), Some(rotation.epoch));
+
+        // GRP-450: the false record holds the `GKEY` up to the bound.
+        install(&mut member, &rotation, now).unwrap();
+        assert!(!member.retry_held(now + 2).is_empty());
+        assert_eq!(member.epoch_to_ask(0), Some(u32::MAX));
+        assert!(member.awaits_epoch(now + GKEY_HOLD - 1));
+        assert!(!member.awaits_epoch(now + GKEY_HOLD));
     }
 
     #[test]

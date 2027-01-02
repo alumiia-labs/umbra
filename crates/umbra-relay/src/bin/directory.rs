@@ -82,7 +82,7 @@ fn settings(text: &str) -> BTreeMap<&str, &str> {
 /// The `SignedLogKeySet` of the set of `new` under each signer of `old`
 /// (`DIS-045`, `DIS-064`).
 fn sign_keyset(old: &BTreeMap<&str, &str>, new: &BTreeMap<&str, &str>) -> Option<Vec<u8>> {
-    let (old_keys, _) = keys(old)?;
+    let (old_keys, before) = keys(old)?;
     let (_, next) = keys(new)?;
     let (set, _) = LogKeySet::parse(&next).ok()?;
     let preimage = set.rotation_preimage().ok()?;
@@ -96,6 +96,11 @@ fn sign_keyset(old: &BTreeMap<&str, &str>, new: &BTreeMap<&str, &str>) -> Option
             .ok()?;
         out.extend_from_slice(&sig.to_bytes());
     }
+
+    // DIS-065: a client takes the next epoch alone. The test here is the one
+    // of a client, thus no set goes out that each client rejects.
+    let (before, _) = LogKeySet::parse(&before).ok()?;
+    before.rotate(&out).ok()?;
 
     Some(out)
 }
@@ -189,7 +194,10 @@ async fn run() -> ExitCode {
             };
 
             let Some(signed) = sign_keyset(&settings(&old), &settings(&new)) else {
-                eprintln!("the two settings files give no signed key set");
+                eprintln!(
+                    "the two settings files give no signed key set; \
+                     keyset_epoch of the new one is the old one plus 1 (DIS-065)"
+                );
                 return ExitCode::from(2);
             };
 
@@ -255,7 +263,10 @@ async fn run() -> ExitCode {
             .and_then(|chain| directory.set_keyset_chain(chain).ok())
             .is_none()
         {
-            eprintln!("keyset_chain does not end at the key set of the signers");
+            eprintln!(
+                "keyset_chain does not end at the key set of the signers, or a link \
+                 does not follow the one before it"
+            );
             return ExitCode::from(2);
         }
     }
@@ -312,5 +323,32 @@ async fn run() -> ExitCode {
             eprintln!("the store does not load");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_key_set_takes_the_next_epoch_alone() {
+        let text = |tag: u8, epoch: u64| {
+            let seed = |index: u8| hex::write(&[tag.wrapping_add(index); 32]);
+            format!(
+                "signer_seeds={},{},{}\nvoprf_seed={}\nvrf_seed={}\nissuer_seed={}\nkeyset_epoch={epoch}",
+                seed(1),
+                seed(2),
+                seed(3),
+                seed(4),
+                seed(5),
+                seed(6)
+            )
+        };
+        let (old, next, far) = (text(1, 1), text(40, 2), text(40, 3));
+
+        // DIS-065: each client rejects a set two epochs later.
+        assert!(sign_keyset(&settings(&old), &settings(&next)).is_some());
+        assert!(sign_keyset(&settings(&old), &settings(&far)).is_none());
+        assert!(sign_keyset(&settings(&old), &settings(&old)).is_none());
     }
 }

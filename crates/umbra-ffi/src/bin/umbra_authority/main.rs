@@ -80,7 +80,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use umbra_ffi::clock::unix_now;
 
@@ -90,7 +90,6 @@ use umbra_core::{
     directory::{
         bloc::BlocList,
         manifest::{ListedRelay, RelayManifest, RelaySet},
-        removal::LinkRemoval,
         report::LinkFaultReport,
         root::{Consensus, DirectoryKeySet},
         EPOCH_SECONDS,
@@ -389,12 +388,25 @@ fn dial_of(relay: &ListedRelay, host_alias: Option<[u8; 4]>) -> Dial {
     }
 }
 
-/// The first ingress relay of a verified set, which the tool dials.
-fn guard_of(set: &RelaySet) -> Result<&ListedRelay, &'static str> {
-    set.relays
+/// The ingress relay of a verified set that `draw` selects, which the tool
+/// dials. With one fixed relay, an outage of that relay would stop each read
+/// of the report queue (`REL-166`).
+fn guard_of(set: &RelaySet, draw: u64) -> Result<&ListedRelay, &'static str> {
+    let ingress: Vec<&ListedRelay> = set
+        .relays
         .iter()
-        .find(|relay| relay.candidate.ingress && relay.addr_v4 != [0; 4])
+        .filter(|relay| relay.candidate.ingress && relay.addr_v4 != [0; 4])
+        .collect();
+
+    draw.checked_rem(ingress.len() as u64)
+        .and_then(|index| ingress.get(usize::try_from(index).ok()?).copied())
         .ok_or("the manifest holds no ingress relay")
+}
+
+/// A fresh draw for [`guard_of`].
+fn fresh_draw() -> Result<u64, &'static str> {
+    umbra_crypto::rand_core::TryRng::try_next_u64(&mut umbra_ffi::runtime::OsRng)
+        .map_err(|_| "the system gives no randomness")
 }
 
 /// What one run reads from the manifest.
@@ -404,16 +416,16 @@ struct Network {
     dial: Dial,
     /// Each relay of a chain.
     chain: Vec<RelayInfo>,
-    /// The removed links (`REL-184`).
-    removed: Vec<LinkRemoval>,
     /// Each relay of the verified set, for the count of a report.
     listed: BTreeSet<[u8; 32]>,
+    /// The verified set, with its removed links (`REL-184`).
+    set: RelaySet,
 }
 
 /// The relays of the manifest that the key set verifies.
 fn relays_of(settings: &Settings) -> Result<Network, &'static str> {
     let set = relay_set(settings)?;
-    let guard = guard_of(&set)?;
+    let guard = guard_of(&set, fresh_draw()?)?;
     let chain = set
         .relays
         .iter()
@@ -430,8 +442,32 @@ fn relays_of(settings: &Settings) -> Result<Network, &'static str> {
         dial: dial_of(guard, settings.host_alias),
         chain,
         listed,
-        removed: set.removed_links,
+        set,
     })
+}
+
+/// The time of the last change of the manifest file.
+fn manifest_time(settings: &Settings) -> Option<SystemTime> {
+    std::fs::metadata(&settings.manifest)
+        .and_then(|file| file.modified())
+        .ok()
+}
+
+/// Whether the manifest file holds other relays or other removed links than
+/// `held`. `read_at` is the time of the file that the last call read, thus a
+/// file with no change costs no verification. A file that does not verify
+/// changes nothing, and the next call reads it again.
+fn has_new_set(settings: &Settings, held: &RelaySet, read_at: &mut Option<SystemTime>) -> bool {
+    let modified = manifest_time(settings);
+    if modified.is_none() || modified == *read_at {
+        return false;
+    }
+
+    let Ok(set) = relay_set(settings) else {
+        return false;
+    };
+    *read_at = modified;
+    set.relays != held.relays || set.removed_links != held.removed_links
 }
 
 /// The challenges of the relays from the ingress relay, each under the
@@ -439,7 +475,8 @@ fn relays_of(settings: &Settings) -> Result<Network, &'static str> {
 /// under load refused pays with a proof of work (`ABU-014`, `ABU-048`).
 async fn challenges(settings: &Settings) -> Option<ChallengeBook> {
     let set = relay_set(settings).ok()?;
-    let dial = dial_of(guard_of(&set).ok()?, settings.host_alias);
+    let guard = guard_of(&set, fresh_draw().ok()?).ok()?;
+    let dial = dial_of(guard, settings.host_alias);
     let bundle = native::fetch_challenges(&dial, tls_of(settings).ok()?)
         .await
         .ok()?;
@@ -607,6 +644,13 @@ struct ReportTotals {
     unopened: u64,
 }
 
+/// Sends `command` to the run, unless the run ends already.
+fn send(commands: &Option<mpsc::UnboundedSender<Command>>, command: Command) {
+    if let Some(commands) = commands {
+        let _ = commands.send(command);
+    }
+}
+
 /// One run: the queue, and each report until the run ends.
 async fn run_once(
     settings: &Arc<Settings>,
@@ -614,12 +658,15 @@ async fn run_once(
     counts: &mut Counts,
     report_sk: &Secret<32>,
 ) -> Result<(), &'static str> {
+    // The time comes before the read, thus a manifest that goes out between
+    // the two counts as a change.
+    let mut read_at = manifest_time(settings);
     let Network {
         guard,
         dial,
         chain,
-        removed,
         listed,
+        set,
     } = relays_of(settings)?;
     let tls = tls_of(settings)?;
 
@@ -631,10 +678,12 @@ async fn run_once(
     node.set_bootstrap(is_provisional(settings)?);
 
     // REL-185: no chain of this run holds a removed link.
-    node.set_removed_links(removed);
+    node.set_removed_links(set.removed_links.clone());
 
     let (commands, runtime_commands) = mpsc::unbounded_channel();
     let (runtime_updates, mut updates) = mpsc::unbounded_channel();
+    // A run with no sender of commands ends.
+    let mut commands = Some(commands);
 
     // A queue of an earlier run continues, and its address stays in the
     // manifest.
@@ -643,7 +692,7 @@ async fn run_once(
         .and_then(|state| node.restore_report_queue(&state).ok())
         .is_some();
     if !restored {
-        let _ = commands.send(Command::MakeReportQueue);
+        send(&commands, Command::MakeReportQueue);
     }
 
     let store = Box::new(QueueStore {
@@ -682,6 +731,15 @@ async fn run_once(
                     logged = reports;
                 }
                 evaluate(settings, key, counts);
+
+                // REL-080, REL-185: this run counts no report of a relay
+                // that joined after its start, and it knows no later removed
+                // link. The loop goes on to the `Offline` of the run, thus
+                // no report that came before it is lost.
+                if commands.is_some() && has_new_set(settings, &set, &mut read_at) {
+                    println!("the manifest holds another relay set, and the run starts again");
+                    commands = None;
+                }
                 continue;
             }
             () = tokio::time::sleep_until(at), if again.is_some() => {
@@ -689,9 +747,9 @@ async fn run_once(
 
                 // ABU-048: the `NEW` goes again with the newest challenges.
                 if let Some(book) = challenges(settings).await {
-                    let _ = commands.send(Command::Challenges { book, now: unix_now() });
+                    send(&commands, Command::Challenges { book, now: unix_now() });
                 }
-                let _ = commands.send(Command::MakeReportQueue);
+                send(&commands, Command::MakeReportQueue);
                 continue;
             }
         };
@@ -891,6 +949,11 @@ fn run_main() -> ExitCode {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use umbra_core::directory::{
+        authority::{entry_of, keyset_bytes_with, sign_manifest_under, Admission, Listing},
+        descriptor::{roles, RelayDescriptor, HOST_LEN},
+    };
+    use umbra_ffi::runtime::OsRng;
 
     fn report_of(epoch: u64, hops: [[u8; 32]; 3]) -> LinkFaultReport {
         LinkFaultReport {
@@ -931,6 +994,133 @@ mod tests {
         // The counts of an epoch that no check reads leave at the prune.
         prune_counts(&mut counts, 10 * EPOCH_SECONDS);
         assert!(counts.is_empty());
+    }
+
+    /// The entry of the relay `seed`: an ingress relay, or a relay of layer 3.
+    fn entry(seed: u8, is_ingress: bool) -> Vec<u8> {
+        let mut host = [0u8; HOST_LEN];
+        host[..9].copy_from_slice(b"localhost");
+        let offered = if is_ingress {
+            roles::INGRESS_OFFERED | roles::CHAIN
+        } else {
+            roles::QUEUE | roles::CHAIN
+        };
+        let descriptor = RelayDescriptor {
+            relay_id: [0; 32],
+            identity_pk: &[],
+            ntor_pk: [seed; 32],
+            addr_v4: [127, seed, 0, 1],
+            addr_v6: [0; 16],
+            port: 443,
+            host,
+            asn: u32::from(seed),
+            jurisdiction: *b"US",
+            family_id: [0; 32],
+            capacity_class: 1,
+            roles: offered,
+            chunk_store_gib: 0,
+            valid_after: 0,
+            sig: &[],
+        }
+        .sign(&SigningKey::from_seed(Secret::new([seed; 32])), &mut OsRng)
+        .unwrap();
+
+        let listing = Listing {
+            descriptor: &descriptor,
+            operator_id: [1; 32],
+            class: 1,
+            is_ingress,
+        };
+        let layer = if is_ingress { 2 } else { 3 };
+        entry_of(&listing, Admission::Fixed { layer }).unwrap()
+    }
+
+    /// Writes a manifest of the current epoch over `entries`, and gives the
+    /// file the time `seconds`.
+    fn write_manifest(settings: &Settings, entries: Vec<Vec<u8>>, seconds: u64) {
+        let keys: Vec<SigningKey> = (0..7u8)
+            .map(|index| SigningKey::from_seed(Secret::new([0x40 + index; 32])))
+            .collect();
+        let keyset = keyset_bytes_with(&keys, 1, 1).unwrap();
+        let manifest = sign_manifest_under(
+            &keys,
+            &keyset,
+            &[0, 1, 2, 3, 4, 5, 6],
+            unix_now() / EPOCH_SECONDS,
+            entries,
+            &BlocList::v1(),
+            &mut OsRng,
+        )
+        .unwrap();
+
+        std::fs::write(&settings.keyset, keyset).unwrap();
+        std::fs::write(&settings.manifest, manifest).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&settings.manifest)
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_run_learns_of_a_relay_that_joined_after_its_start() {
+        let work = || {
+            let dir = std::env::temp_dir().join(format!("umbra-set-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let settings = Settings {
+                keys: KeySource::TestSeed([0; 32]),
+                index: 0,
+                verdicts: dir.join("verdicts"),
+                manifest: dir.join("manifest"),
+                keyset: dir.join("keyset.bin"),
+                ca: None,
+                root_seed: Secret::new([0; 32]),
+                report_seed: Secret::new([0; 32]),
+                state: dir.join("state"),
+                queue: dir.join("queue"),
+                aggregators: Vec::new(),
+                host_alias: None,
+            };
+            let old = vec![entry(1, true), entry(2, true), entry(3, false)];
+            write_manifest(&settings, old.clone(), 1_000);
+            let mut read_at = manifest_time(&settings);
+            let held = relays_of(&settings).unwrap().set;
+            assert!(!has_new_set(&settings, &held, &mut read_at));
+
+            // The manifest of each hour with the same relays ends no run.
+            write_manifest(&settings, old.clone(), 2_000);
+            assert!(!has_new_set(&settings, &held, &mut read_at));
+
+            // A manifest that does not read is no change, and the next one
+            // with one more relay is.
+            std::fs::write(&settings.manifest, b"part").unwrap();
+            assert!(!has_new_set(&settings, &held, &mut read_at));
+            write_manifest(&settings, [old, vec![entry(4, false)]].concat(), 3_000);
+            assert!(has_new_set(&settings, &held, &mut read_at));
+
+            // Each ingress relay gets its turn, and no other relay does.
+            let guards: BTreeSet<[u8; 32]> = (0..8)
+                .map(|draw| guard_of(&held, draw).unwrap().candidate.relay_id)
+                .collect();
+            let ingress: BTreeSet<[u8; 32]> = held
+                .relays
+                .iter()
+                .filter(|relay| relay.candidate.ingress)
+                .map(|relay| relay.candidate.relay_id)
+                .collect();
+            assert_eq!(guards.len(), 2);
+            assert_eq!(guards, ingress);
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        };
+
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn(work)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

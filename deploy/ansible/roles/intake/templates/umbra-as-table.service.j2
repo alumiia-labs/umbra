@@ -2,6 +2,8 @@
 Description=UMBRA intake: a new table of the address ranges of each autonomous system
 After=network-online.target
 Wants=network-online.target
+# A failed download leaves an old table or none, and the timer runs weekly.
+OnFailure=umbra-alert@%N.service
 
 [Service]
 Type=oneshot

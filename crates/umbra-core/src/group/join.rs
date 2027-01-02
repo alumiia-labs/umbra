@@ -335,9 +335,14 @@ pub struct KeyRequestRate {
 impl KeyRequestRate {
     /// Whether a request may go at `now`, and records it if so.
     pub fn allow(&mut self, now: u64) -> bool {
+        self.allow_up_to(KEY_REQUEST_RATE, now)
+    }
+
+    /// As [`KeyRequestRate::allow`], with `rate` requests in one day.
+    pub fn allow_up_to(&mut self, rate: u32, now: u64) -> bool {
         self.sent.retain(|at| now.saturating_sub(*at) < 86_400);
 
-        if self.sent.len() >= usize::try_from(KEY_REQUEST_RATE).unwrap_or(usize::MAX) {
+        if self.sent.len() >= usize::try_from(rate).unwrap_or(usize::MAX) {
             return false;
         }
 

@@ -330,13 +330,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         Ok(Some((row, entry)))
     }
 
-    /// Whether a deletion of its author waits for a message of a group that
-    /// arrives from `sender` now (`DEV-093`). The deletion came before its
-    /// target, thus the view shows nothing at that position (`DEV-102`).
-    /// The entry stays until `REF_ORPHAN_TTL`. Each replica gives the
-    /// message, and the copy of the other one stays out with it. The change
-    /// is one of that index, or of the index that a re-key of that member
-    /// moved it to.
+    /// Whether a deletion of its author, or one of the user from another
+    /// device, waits for a message of a group that arrives from `sender` now
+    /// (`DEV-093`). The deletion came before its target, thus the view shows
+    /// nothing at that position (`DEV-102`). The entry stays until
+    /// `REF_ORPHAN_TTL`. Each replica gives the message, and the copy of the
+    /// other one stays out with it. The change of an author is one of that
+    /// index, or of the index that a re-key of that member moved it to.
     pub(super) fn held_group_deletion(
         &self,
         conversation: ConversationId,
@@ -344,6 +344,10 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         sender: u16,
         now_ms: u64,
     ) -> Result<bool, Error> {
+        if self.own_deletion_waits(conversation, msg_id, now_ms)? {
+            return Ok(true);
+        }
+
         let moved = self.group_of(conversation)?.roster().successor_of(sender);
         for index in [Some(sender), moved].into_iter().flatten() {
             if !self.is_same_member(conversation, sender, index)? {

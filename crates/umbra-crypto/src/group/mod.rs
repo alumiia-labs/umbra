@@ -65,7 +65,7 @@ impl MemberKeys {
         x.expose_mut().copy_from_slice(x_part);
         dz.expose_mut().copy_from_slice(dz_part);
 
-        // Part 5 §5.8 gives the seed itself to ML-DSA and to the HKDF above.
+        // Part 11 §11.3.3 gives the seed itself to ML-DSA and to the HKDF above.
         // The two functions differ (SHAKE and HMAC-SHA3), thus the keys are
         // apart. A labeled expand for the roster key needs a format change.
         Self {

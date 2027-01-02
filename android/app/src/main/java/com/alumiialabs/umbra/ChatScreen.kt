@@ -44,6 +44,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,6 +61,7 @@ import androidx.compose.foundation.border
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontStyle
@@ -119,7 +121,10 @@ fun ChatScreen(chat: Chat, onBack: () -> Unit, push: (Screen) -> Unit, target: L
 
     // Part 6 §6.6.9: the text of the field starts and ends a typing state.
     LaunchedEffect(conversation) {
-        composer.onChange = { if (!chat.isGroup) Core.typing(conversation, !composer.isEmpty) }
+        composer.onChange = {
+            state.textChanges++
+            if (!chat.isGroup) Core.typing(conversation, !composer.isEmpty)
+        }
     }
 
     val scope = rememberCoroutineScope()
@@ -210,7 +215,8 @@ private class ChatState(
     // Whether the list follows its end at the next load. A user at the end
     // stays there when a message comes or when the newest bubble grows, by a
     // reaction or an edit. A user who reads further up stays there. A send of
-    // this user leads to the end.
+    // this user leads to the end. The mark stays until the list is at its end,
+    // because a second load can stop the move of the first one.
     var followsEnd by mutableStateOf(false)
     var jumpsAtNextLoad by mutableStateOf(false)
 
@@ -229,6 +235,10 @@ private class ChatState(
     // edit (Part 7 §7.5.3).
     var edited by mutableStateOf<Line?>(null)
     var heldDraft by mutableStateOf<CharArray?>(null)
+
+    // The count of the changes of the field, thus the draft goes to the
+    // store while the view stays open.
+    var textChanges by mutableIntStateOf(0)
 
     // The text of each send and each edit that has no result yet. One that
     // fails puts its text back into an empty composer, thus the user loses
@@ -288,6 +298,7 @@ private class ChatState(
         composer.onChange = null
         composer.set(chars)
         composer.onChange = typing
+        textChanges++
     }
 
     fun putBackDraft() {
@@ -326,7 +337,7 @@ private fun ChatListEffects(
                     .firstOrNull()
                     ?.info?.storedAtMs
             } else {
-                state.followsEnd = state.jumpsAtNextLoad || !listState.canScrollForward
+                state.followsEnd = state.followsEnd || state.jumpsAtNextLoad || !listState.canScrollForward
                 state.jumpsAtNextLoad = false
             }
             onLoaded(loaded)
@@ -349,9 +360,17 @@ private fun ChatListEffects(
             state.isPlaced = true
             // A visit that starts with new messages starts at the line.
             val firstNew = lines.indexOfFirst { it.info.storedAtMs == state.newFrom && !it.info.outgoing }
-            if (firstNew >= 0) listState.scrollToItem(firstNew) else toEnd()
-        } else if (state.followsEnd) {
+            if (firstNew >= 0) {
+                listState.scrollToItem(firstNew)
+                return@LaunchedEffect
+            }
+
+            state.followsEnd = true
+        }
+
+        if (state.followsEnd) {
             toEnd()
+            state.followsEnd = false
         }
     }
 
@@ -482,6 +501,16 @@ private fun ChatDraftEffects(conversation: Conversation, state: ChatState) {
     val keepDraft: () -> Unit = {
         val draft = if (state.edited == null) state.composer.copy() else state.heldDraft?.copyOf() ?: CharArray(0)
         Core.keepDraft(conversation, draft)
+    }
+    // The auto-lock closes the store before the view leaves, thus a draft
+    // that waits for the end of the view is lost.
+    LaunchedEffect(conversation) {
+        snapshotFlow { state.textChanges }.collectLatest { changes ->
+            if (changes == 0) return@collectLatest
+
+            delay(DRAFT_WAIT_MS)
+            keepDraft()
+        }
     }
     DisposableEffect(owner, conversation) {
         val keeper = LifecycleEventObserver { _, event ->
@@ -2030,6 +2059,14 @@ private fun ClearedLine(chat: Chat) {
 
 /** A scroll offset above the height of each item: the end of the list. */
 private const val END_OF_LIST = 1_000_000
+
+/**
+ * The pause of the text before the draft goes to the store. A shorter one
+ * sends more sync records. The shortest idle time of the auto-lock is 5
+ * minutes.
+ */
+private const val DRAFT_WAIT_MS = 5_000L
+
 private const val FAILED = 4
 private const val READ = 3
 

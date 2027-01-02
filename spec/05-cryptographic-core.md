@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 5: Cryptographic Core
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -42,6 +42,7 @@ manner, and it carries a dependency cap of its own.
 | AUX-7 | **XChaCha20-Poly1305** | 24-byte random nonce | Storage master key wrap, and each database record | Part 14 §14.6.4 |
 | AUX-8 | **Equi-X** | the `hashx` and `equix` crates, with the JIT off | Proof of work as a surge valve | Part 13 §13.8 |
 | AUX-9 | **Two-aggregator additive secret sharing with Laplace noise** | PrivEx-S2, `b = σ/ε` | The relay statistic that a directory publishes | Part 10 §10.8 |
+| AUX-10 | **The `UsernameCaseMapped` profile** | RFC 8265. It is a text transform and holds no secret | The canonical form of a handle name | Part 9 §9.3.2 |
 
 A per-record storage key has no counter, thus AUX-7 needs a 24-byte random
 nonce.
@@ -1299,8 +1300,8 @@ raise `MSG_TTL` alone.
 > Part 15 §15.3 records the residual.
 
 **[CRY-153]** A session MUST drop each skipped key older than `SKIP_TTL` at
-each skip, and a skip that would pass `MAX_STORED` or `MAX_BYTES` MUST drop the
-oldest keys first. A session that refused a skip at the limit would open no
+each skip and at each check of the rotations (Part 3 §3.2.4). A skip that would
+pass `MAX_STORED` or `MAX_BYTES` MUST drop the oldest keys first. A session that refused a skip at the limit would open no
 later record of that peer, and the contact would end.
 
 **[CRY-155]** A session MUST hold the skipped keys of at most `MAX_CHAINS`

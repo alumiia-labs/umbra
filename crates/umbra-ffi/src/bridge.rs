@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     client::Client,
-    runtime::{Command, Ended, Prior, Update},
+    runtime::{Command, Ended, Prior, Setup, Update},
     ConversationId, Delivery, Error, MsgRef,
 };
 
@@ -49,9 +49,9 @@ pub enum NetEvent {
     /// The sync channel of another device of this set opened. No view
     /// shows it as a contact.
     DeviceLinked(ConversationId),
-    /// The client refused an invitation command, such as a bundle that does
-    /// not parse.
-    Refused,
+    /// The client refused a command that sets up a contact, such as a bundle
+    /// that does not parse, or no relay took it.
+    Refused(Setup),
     /// A contact request arrived on a rendezvous queue (Part 9 §9.6).
     ContactRequest,
 }
@@ -262,6 +262,15 @@ impl Bridge {
     /// client, whose relays its chains put last (`NET-310`).
     pub fn set_other_chains(&self, chains: Vec<[[u8; 32]; 3]>) -> Result<(), Error> {
         self.command(Command::OtherChains(chains))
+    }
+
+    /// Gives the run the link-fault reports of a transfer run or of a group
+    /// run (`ATT-119`, `GRP-197`).
+    pub fn take_faults(
+        &self,
+        faults: umbra_core::session::faults::LinkFaults,
+    ) -> Result<(), Error> {
+        self.command(Command::Faults(Box::new(faults)))
     }
 
     /// Makes the run a push-wake session (`NET-097`, `NET-100`).
@@ -520,7 +529,7 @@ impl Bridge {
             Update::DeviceInvitation(bundle) => {
                 Some(NetEvent::DeviceInvitation(Zeroizing::new(bundle)))
             }
-            Update::Refused => Some(NetEvent::Refused),
+            Update::Refused(setup) => Some(NetEvent::Refused(setup)),
             Update::InvitationGone => Some(NetEvent::InvitationGone),
             Update::Contact {
                 contact, is_device, ..

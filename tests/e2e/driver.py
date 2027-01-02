@@ -33,9 +33,14 @@ class Device:
         return self.run("shell", command, check=check, timeout=timeout).decode(errors="replace")
 
     def prepare(self):
-        """Stops each animation, thus a dump waits for no idle state. Sets the media volume to 0."""
+        """Stops each animation, thus a dump waits for no idle state. Sets the media volume to 0.
+
+        The keyboard can take a tap of `input` as a stylus. Its help window for
+        a stylus then covers the app and takes the next keys.
+        """
         for scale in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
             self.shell(f"settings put global {scale} 0")
+        self.shell("settings put secure stylus_handwriting_enabled 0")
         self.shell("cmd media_session volume --stream 3 --set 0", check=False)
 
     def pick_file(self, name):
@@ -100,6 +105,16 @@ class Device:
             time.sleep(0.5)
         state = "takes" if expected else "refuses"
         raise Fault(f"{self.serial}: the window still {state} a screenshot")
+
+    def wait_service(self, name, timeout=60):
+        """Waits until a service of the app runs in the foreground."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            records = self.shell(f"dumpsys activity services {PACKAGE}/.{name}", check=False)
+            if "isForeground=true" in records:
+                return
+            time.sleep(1)
+        raise Fault(f"{self.serial}: the service '{name}' does not run after {timeout} s")
 
     def nodes(self):
         """Each node of the window that is on the screen now."""
@@ -205,6 +220,23 @@ class Device:
 
     def back(self):
         self.shell("input keyevent 4")
+
+    def shows_keyboard(self):
+        return "mInputShown=true" in self.shell("dumpsys input_method", check=False)
+
+    def hide_keyboard(self, timeout=5):
+        """Closes the keyboard. A back key with no keyboard leaves the view."""
+        deadline = time.monotonic() + timeout
+        while not self.shows_keyboard():
+            if time.monotonic() > deadline:
+                return
+            time.sleep(0.2)
+
+        # A key during the opening of the keyboard can reach the view too.
+        time.sleep(0.7)
+        self.back()
+        while self.shows_keyboard() and time.monotonic() < deadline:
+            time.sleep(0.2)
 
     def text(self, tag, timeout=30):
         return text_of(self.wait(tag, timeout))

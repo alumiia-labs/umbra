@@ -198,6 +198,9 @@ fun TakeOverScreen(onBack: () -> Unit) {
     var digits by remember { mutableStateOf<CharArray?>(null) }
     var isRunning by remember { mutableStateOf(false) }
     var isRefused by remember { mutableStateOf(false) }
+    // A plain holder: the callback below reads it after the view left.
+    val hasLeft = remember { booleanArrayOf(false) }
+    DisposableEffect(Unit) { onDispose { hasLeft[0] = true } }
     LaunchedEffect(Unit) { Core.takeOverCount { count = it } }
 
     digits?.let { held ->
@@ -207,6 +210,7 @@ fun TakeOverScreen(onBack: () -> Unit) {
             onBack,
         ) { show ->
             show(held)
+            RecoveryPrompt.seen(context)
         }
         return
     }
@@ -255,11 +259,16 @@ fun TakeOverScreen(onBack: () -> Unit) {
                 isRunning = true
                 isRefused = false
                 Core.takeOver(context) { code ->
+                    // No view shows the digits after the user left.
+                    if (hasLeft[0]) {
+                        code?.fill('\u0000')
+                        return@takeOver
+                    }
+
                     isRunning = false
                     if (code == null) {
                         isRefused = true
                     } else {
-                        RecoveryPrompt.seen(context)
                         digits = code
                     }
                 }
@@ -277,6 +286,8 @@ fun TakeOverScreen(onBack: () -> Unit) {
 fun LinkDeviceScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     var attempt by remember { mutableStateOf(0) }
+    // The ticket is a secret for its life: a second holder can write a hello.
+    KeepSecure()
     LaunchedEffect(attempt) {
         Core.startLink(context)
         while (true) {

@@ -593,7 +593,8 @@ fn read_settings(path: &str, takes_place: bool) -> Option<Settings> {
                     // The line would change nothing, and silence would let
                     // an operator think that the cap holds.
                     eprintln!(
-                        "max_conns_per_ip has no effect: a relay with a layer line of 2 or 3                          applies no cap for one address (NET-334)"
+                        "max_conns_per_ip has no effect: a relay with a layer line of 2 or 3 \
+                         applies no cap for one address (NET-334)"
                     );
                     0
                 }
@@ -639,9 +640,6 @@ fn read_settings(path: &str, takes_place: bool) -> Option<Settings> {
     })
 }
 
-/// Prints a new identity for a settings file. The secrets show on the
-/// terminal of the operator one time, and no file of this program holds
-/// them.
 /// The longest time that `hold-port` keeps a port.
 const HOLD_PORT_MOST: u64 = 120;
 
@@ -671,6 +669,9 @@ async fn hold_port(port: &str, seconds: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Prints a new identity for a settings file. The secrets show on the
+/// terminal of the operator one time, and no file of this program holds
+/// them.
 fn keygen() -> ExitCode {
     let mut identity_seed = Zeroizing::new([0u8; 32]);
     let mut static_secret = Zeroizing::new([0u8; 32]);

@@ -31,7 +31,7 @@ use super::{
     epoch::EpochStore,
     roster::{count, Roster, STORED_VERSION},
     send::PairCache,
-    GROUP_GAP_TIMEOUT, GROUP_ROSTER_WAIT,
+    GROUP_GAP_TIMEOUT, GROUP_ROSTER_WAIT, LACKED_EPOCHS_MAX,
 };
 use crate::Error;
 
@@ -388,17 +388,18 @@ impl Receiver {
         // buffer serves all the keys. The plaintext is message content, thus
         // a drop wipes it.
         let mut plain_bytes = Zeroizing::new(alloc::vec![0u8; bucket.group_record()]);
-        let mut opened: Option<(usize, bool, bool)> = None;
+        let mut opened = None;
         for key in &keys {
             if let Ok(n) = open_content(&record, &key.key, ctx.roster.group_id(), &mut plain_bytes)
             {
-                opened = Some((n, key.previous, key.alternate));
+                opened = Some((n, key));
                 break;
             }
         }
 
         // One error covers the open, the tag, and the parse (GRP-251).
-        let (plain_len, previous_epoch, under_alternate) = opened.ok_or(Error::Unverified)?;
+        let (plain_len, opened_by) = opened.ok_or(Error::Unverified)?;
+        let previous_epoch = opened_by.previous;
         plain_bytes.truncate(plain_len);
         let roster_epoch = Self::roster_epoch_of(&plain_bytes)?;
 
@@ -490,6 +491,7 @@ impl Receiver {
                 counter: plain.counter,
                 roster_epoch,
                 app_hash: &app_hash(plain.app),
+                record_key: &opened_by.key,
             },
             &tag,
         )?;
@@ -524,12 +526,6 @@ impl Receiver {
             .is_some_and(|member| member.role == Role::Observer);
         if is_observer && !observer_may_post(plain.app) {
             return Err(Error::Unverified);
-        }
-
-        // GRP-273: an active member other than the rotator of a secret
-        // writes under it, thus the group holds that secret.
-        if is_active && !previous_epoch {
-            ctx.epochs.confirm(sender, under_alternate);
         }
 
         let epoch = record.epoch;
@@ -585,6 +581,14 @@ impl Receiver {
                 return Ok(Outcome::Duplicate);
             }
             repeated = true;
+        }
+
+        // GRP-273: an active member other than the rotator of a secret
+        // writes under it, thus the group holds that secret. A copy that
+        // the other replica gives later tells nothing new, and it must not
+        // move the send key back.
+        if is_active && !previous_epoch && !repeated {
+            ctx.epochs.confirm(sender, opened_by.alternate);
         }
 
         let has_hole = self
@@ -672,14 +676,42 @@ impl Receiver {
             .collect()
     }
 
-    /// The newest group epoch among the records held, which names an
-    /// epoch this member may lack (§11.4.3).
-    pub fn newest_held_epoch(&self) -> Option<u32> {
+    /// The group epoch and the arrival of each held record of an epoch
+    /// above `current`.
+    fn held_above(&self, current: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.held
             .iter()
-            .filter_map(|held| GroupQueueRecord::parse(&held.bytes, held.bucket).ok())
-            .map(|record| record.epoch)
-            .max()
+            .filter_map(|held| {
+                let record = GroupQueueRecord::parse(&held.bytes, held.bucket).ok()?;
+                Some((record.epoch, held.arrived_at))
+            })
+            .filter(move |(epoch, _)| *epoch > current)
+    }
+
+    /// The epochs above `current` that the held records name, which this
+    /// member may lack (§11.4.3). No key opened such a record, thus any
+    /// writer of the queue can name an epoch that no member holds. The
+    /// epoch of the most records comes first, and [`LACKED_EPOCHS_MAX`]
+    /// bounds the list.
+    pub fn lacked_epochs(&self, current: u32) -> Vec<u32> {
+        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for (epoch, _) in self.held_above(current) {
+            let count = counts.entry(epoch).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+
+        let mut epochs: Vec<(u32, usize)> = counts.into_iter().collect();
+        epochs.sort_by_key(|(_, count)| core::cmp::Reverse(*count));
+        epochs
+            .into_iter()
+            .map(|(epoch, _)| epoch)
+            .take(LACKED_EPOCHS_MAX)
+            .collect()
+    }
+
+    /// The arrival of the oldest held record of an epoch above `current`.
+    pub fn lacks_since(&self, current: u32) -> Option<u64> {
+        self.held_above(current).map(|(_, at)| at).min()
     }
 
     /// Takes the held records, for a caller that tries each one again: a

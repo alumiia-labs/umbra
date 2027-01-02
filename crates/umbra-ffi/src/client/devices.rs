@@ -90,8 +90,9 @@ fn kept_epoch_key(epoch: u64) -> Vec<u8> {
 /// that channel at a linked device.
 pub(super) const PENDING_PEER_SETTING: &[u8] = b"device-pending-peer";
 pub(super) const SYNC_BUNDLE_SETTING: &[u8] = b"device-sync-bundle";
-/// The existing device of a link and its causal counter at the snapshot
-/// (`DEV-311`).
+/// The existing device of a link, its causal counter at the confirmation,
+/// and its `lamport` at the snapshot (`DEV-311`, `DEV-364`). A snapshot of
+/// an earlier build ends before the `lamport`.
 pub(super) const LINK_FLOOR_SETTING: &[u8] = b"device-link-floor";
 /// The queue of each sync invitation of this device that waits for its
 /// flight 1 (`DEV-290`), 32 bytes each. The setting stays on the device.
@@ -467,7 +468,10 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         // crash after the epoch, loses no rotation and no notice.
         let channel = self.peer_channels()?.get(&device).copied();
         self.owe_revocation(device, channel, &bytes, true, rng)?;
-        self.put_roster(&bytes, rng)?;
+
+        // DEV-365: the re-key of each group is a debt of the same kind.
+        let rekeys = self.owed_rekey_writes(crate::clock::unix_now())?;
+        self.put_roster_with(&bytes, rekeys, rng)?;
 
         // DEV-313: the revoked device learns of it once, on the channel
         // that ends when a relay took the notice, thus it can show it
@@ -559,13 +563,43 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         }
 
         batch.commit()?;
-
-        // The run that is up takes the rotations at its next step, each
-        // with a new guard (`NET-357`).
-        self.rotation_asked = 0;
-        self.rotation_guarded.clear();
+        self.ask_rotations_again();
 
         Ok(())
+    }
+
+    /// What an epoch of another device with a new `revoked` entry makes this
+    /// device owe, as writes for the commit of that epoch: the re-key of each
+    /// group (`DEV-365`), a new queue for each contact (§7.7 step 2c), and a
+    /// new queue for each published entry (`DEV-347`). A device that owns no
+    /// channel owes none of them.
+    pub(super) fn revocation_writes(&self, gone: &[DeviceId]) -> Result<Vec<RowWrite>, Error> {
+        if gone.is_empty() || !self.owns_channels()? {
+            return Ok(Vec::new());
+        }
+
+        let mut writes = self.owed_rekey_writes(crate::clock::unix_now())?;
+        let owed = [
+            (ROTATION_OWED, self.rotations_to_owe()?),
+            (RENDEZVOUS_OWED, self.rendezvous_to_owe()?),
+        ];
+
+        let store = &self.open_ref()?.store;
+        for (key, value) in owed {
+            if !value.is_empty() {
+                let row = store.row_id(SETTINGS, key);
+                writes.push(RowWrite::Put(SETTINGS, row, Zeroizing::new(value)));
+            }
+        }
+
+        Ok(writes)
+    }
+
+    /// The run that is up takes each owed rotation at its next step, with a
+    /// new guard (`NET-357`).
+    pub(super) fn ask_rotations_again(&mut self) {
+        self.rotation_asked = 0;
+        self.rotation_guarded.clear();
     }
 
     /// The row of the owed rotations with each contact of this device in
@@ -934,29 +968,19 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             .filter(|device| !previous.revoked.contains(device))
             .copied()
             .collect();
-        // Step 2c: the device that owns the channels owes each contact and
-        // each published entry a new queue, whichever device signed the
-        // epoch (DEV-347).
-        if !gone.is_empty() && self.owns_channels()? {
-            let owed = self.rotations_to_owe()?;
-            if !owed.is_empty() {
-                self.put_setting(ROTATION_OWED, &owed, rng)?;
-            }
-            let rendezvous = self.rendezvous_to_owe()?;
-            if !rendezvous.is_empty() {
-                self.put_setting(RENDEZVOUS_OWED, &rendezvous, rng)?;
-            }
-
-            self.rotation_asked = 0;
-            self.rotation_guarded.clear();
-        }
+        // Steps 2c and 2e: the device that owns the channels owes them,
+        // whichever device signed the epoch.
+        let owed = self.revocation_writes(&gone)?;
 
         // DEV-317: the claims fold before the epoch is the head. A second
         // delivery of a stored epoch returns early, thus a fault after the
         // store of the epoch would leave this device as an owner for good.
         // A fold that ran before a fault runs again and changes nothing.
         self.fold_claims(&before, &next, rng)?;
-        self.put_roster(bytes, rng)?;
+        self.put_roster_with(bytes, owed, rng)?;
+        if !gone.is_empty() {
+            self.ask_rotations_again();
+        }
         for device in gone {
             self.end_sync_channel(device, rng)?;
         }
@@ -1307,8 +1331,15 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
 
         // DEV-311: the counter at the confirmation; each record after it
         // waits for the new device under DEV-297, and the snapshot holds
-        // the state of each one at or below it.
-        let floor = [identity.device_id.as_slice(), &sync_floor.to_be_bytes()].concat();
+        // the state of each one at or below it. The `lamport` is the one of
+        // that state, thus a first write of the new device wins over it.
+        let lamport = self.sync_engine()?.map_or(0, |engine| engine.lamport());
+        let floor = [
+            identity.device_id.as_slice(),
+            &sync_floor.to_be_bytes(),
+            &lamport.to_be_bytes(),
+        ]
+        .concat();
         let mut rows = vec![
             put(SETTINGS, LINK_FLOOR_SETTING, floor),
             put(DEVICE_ROSTER, ROSTER_KEY, roster.to_vec()),
@@ -1386,5 +1417,279 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
         let mut batch = open.store.begin();
         batch.delete(SETTINGS, row);
         Ok(batch.commit()?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+pub(super) mod tests {
+    use umbra_core::{
+        devset::engine::SyncEngine,
+        session::node::{ContactId, StateChange},
+        store::{engine::MemoryBackend, wrap::Cost},
+        Error as CoreError,
+    };
+    use umbra_crypto::{
+        hmac::{digest::KeyInit, Hmac, Mac},
+        rand_core::{TryCryptoRng, TryRng},
+        sha2::Sha256,
+    };
+
+    use super::*;
+    use crate::client::groups::GROUP_PRESENCE;
+
+    pub(in crate::client) struct Rng(pub u64);
+
+    impl TryRng for Rng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.try_next_u64()? as u32)
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            Ok(self.0 >> 11 ^ self.0 << 7)
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for chunk in dst.chunks_mut(8) {
+                let bytes = self.try_next_u64()?.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for Rng {}
+
+    pub(in crate::client) struct Element([u8; 32]);
+
+    impl SecureElement for Element {
+        fn keyed(&self, input: &[u8]) -> Result<[u8; 32], CoreError> {
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(&self.0).map_err(|_| CoreError::Malformed)?;
+            mac.update(input);
+            Ok(mac.finalize().into_bytes().into())
+        }
+    }
+
+    type Device = Client<MemoryBackend, Element>;
+
+    const T0: u64 = 1_700_000_000;
+    const RELAYS: [[u8; 32]; 2] = [[0xA1; 32], [0xB2; 32]];
+
+    pub(in crate::client) fn new_client(rng: &mut Rng) -> Device {
+        let passphrase: Vec<u16> = "correct horse".encode_utf16().collect();
+        Client::create(
+            MemoryBackend::default(),
+            Element([1; 32]),
+            &passphrase,
+            Cost { m_kib: 64, t: 1 },
+            1_000,
+            rng,
+        )
+        .unwrap()
+    }
+
+    fn hello(identity: &DeviceIdentity) -> LinkHello {
+        LinkHello {
+            device_id: identity.device_id,
+            device_pk: identity.device_key().public().clone(),
+            roster_pk: identity.roster_key().verifying_key().to_bytes().to_vec(),
+            label: identity.label,
+            ct: umbra_crypto::kem::Ciphertext::from_bytes(&[0; umbra_crypto::kem::CIPHERTEXT_LEN])
+                .unwrap(),
+        }
+    }
+
+    /// An owner of a set with one contact and one group, and the two linked
+    /// devices of the set.
+    struct Set {
+        phone: Device,
+        laptop: DeviceIdentity,
+        tablet: DeviceIdentity,
+        group: ConversationId,
+        rng: Rng,
+    }
+
+    fn set_with_a_group(seed: u64) -> Set {
+        let mut rng = Rng(seed);
+        let mut phone = new_client(&mut rng);
+        let change = StateChange::Contact {
+            contact: ContactId([9; 32]),
+            state: Zeroizing::new(vec![0x04, 2, 3]),
+        };
+        phone
+            .commit_network(&[change], &[], T0 * 1_000, &mut rng)
+            .unwrap();
+
+        let group = phone.create_group("Summit", RELAYS, T0, &mut rng).unwrap();
+        let group_id = phone.group_info(group).unwrap().group_id;
+        for (replica, relay) in RELAYS.into_iter().enumerate() {
+            phone
+                .group_queue_made(
+                    &group_id,
+                    replica as u8,
+                    relay,
+                    [replica as u8; 32],
+                    &mut rng,
+                )
+                .unwrap();
+        }
+
+        phone.ensure_device_set("Phone", &mut rng).unwrap();
+        let laptop = DeviceIdentity::generate("Laptop", &mut rng);
+        let tablet = DeviceIdentity::generate("Tablet", &mut rng);
+        for device in [&laptop, &tablet] {
+            let epoch = phone.sign_linked_device(&hello(device), &mut rng).unwrap();
+            phone.commit_roster(&epoch, &mut rng).unwrap();
+        }
+
+        Set {
+            phone,
+            laptop,
+            tablet,
+            group,
+            rng,
+        }
+    }
+
+    /// Whether the store holds the debt of a re-key of `group`.
+    fn owes_rekey(client: &Device, group: ConversationId) -> bool {
+        let store = &client.open_ref().unwrap().store;
+        let row = store.row_id(GROUP_PRESENCE, &[&group.0[..], b"rekeys"].concat());
+        store
+            .get(GROUP_PRESENCE, &row)
+            .unwrap()
+            .is_some_and(|clock| clock.iter().any(|byte| *byte != 0))
+    }
+
+    /// The epoch `epoch` over `parent` that `signer` signs and that revokes
+    /// `gone`.
+    fn revoking(
+        parent: &[u8],
+        epoch: u64,
+        signer: &DeviceIdentity,
+        gone: DeviceId,
+        rng: &mut Rng,
+    ) -> Vec<u8> {
+        let before = Roster::parse(parent).unwrap();
+        let next = Roster {
+            epoch,
+            devices: before
+                .devices
+                .iter()
+                .filter(|entry| entry.device_id != gone)
+                .cloned()
+                .collect(),
+            revoked: vec![gone],
+            claims: Vec::new(),
+            prev_hash: Roster::hash(parent),
+            signer_id: signer.device_id,
+            sig: before.sig,
+        };
+        sign_roster(&next, &signer.roster_key(), rng).unwrap()
+    }
+
+    #[test]
+    fn a_removal_owes_the_rekey_of_each_group_in_the_commit_of_its_epoch() {
+        let mut set = set_with_a_group(41);
+        assert!(!owes_rekey(&set.phone, set.group));
+
+        // DEV-365: the process ends after the epoch and before the re-key.
+        // The store holds the debt.
+        set.phone
+            .revoke_device(set.tablet.device_id, &mut set.rng)
+            .unwrap();
+        assert!(owes_rekey(&set.phone, set.group));
+
+        // The sweep of the next run takes it, and the debt ends.
+        set.phone
+            .expire_group_holds((T0 + 3_600) * 1_000, &mut set.rng)
+            .unwrap();
+        assert!(!owes_rekey(&set.phone, set.group));
+    }
+
+    #[test]
+    fn an_epoch_of_another_device_that_revokes_owes_each_debt_of_the_owner() {
+        let mut set = set_with_a_group(42);
+        let head = set.phone.roster_bytes().unwrap().unwrap();
+        let next = revoking(&head, 3, &set.laptop, set.tablet.device_id, &mut set.rng);
+
+        // DEV-262: the owner of the channels applied the epoch.
+        assert!(set.phone.apply_roster(&next, &mut set.rng).unwrap());
+        assert!(owes_rekey(&set.phone, set.group));
+        assert!(set.phone.setting(ROTATION_OWED).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_rival_epoch_that_wins_and_revokes_owes_each_debt_of_the_owner() {
+        let mut set = set_with_a_group(43);
+        let parent = set.phone.kept_epoch(1).unwrap().unwrap();
+        let gone = [0xEE; 16];
+        let rival = revoking(&parent, 2, &set.laptop, gone, &mut set.rng);
+
+        // DEV-177: a revocation wins over an ordinary epoch at one index.
+        assert!(set.phone.apply_roster(&rival, &mut set.rng).unwrap());
+        assert!(owes_rekey(&set.phone, set.group));
+        assert!(set.phone.setting(ROTATION_OWED).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_link_snapshot_carries_the_lamport_and_one_of_an_earlier_build_still_reads() {
+        let mut set = set_with_a_group(44);
+        let own = set.phone.device_identity().unwrap().unwrap();
+        set.phone
+            .set_pending_peer(set.tablet.device_id, &set.tablet.label, &mut set.rng)
+            .unwrap();
+        let mut engine = SyncEngine::new(own.device_id, &[set.tablet.device_id]).unwrap();
+        engine.start_lamport_at(7);
+        set.phone.put_engine(&engine, None, &mut set.rng).unwrap();
+
+        let roster = set.phone.roster_bytes().unwrap().unwrap();
+        let floor_row = set
+            .phone
+            .open_ref()
+            .unwrap()
+            .store
+            .row_id(SETTINGS, LINK_FLOOR_SETTING);
+        let floor = set
+            .phone
+            .link_rows(&roster, b"bundle", 5)
+            .unwrap()
+            .into_iter()
+            .find_map(|row| match row {
+                BackupRow::Put { row, plain, .. } if row == floor_row => Some(plain.to_vec()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(floor.len(), 32);
+
+        // DEV-364: the new device starts at the `lamport` of the snapshot. A
+        // snapshot of an earlier build ends after the causal counter.
+        for (bytes, lamport) in [(&floor[..], 7), (&floor[..24], 0)] {
+            let mut tablet = new_client(&mut set.rng);
+            tablet
+                .put_device_identity(&set.tablet, false, &mut set.rng)
+                .unwrap();
+            tablet.put_roster(&roster, &mut set.rng).unwrap();
+            let peer = [own.device_id.as_slice(), &own.label].concat();
+            tablet
+                .put_setting(PENDING_PEER_SETTING, &peer, &mut set.rng)
+                .unwrap();
+            let channel = tablet.conversation_for(&[0x7C; 32]).unwrap();
+            tablet.mark_device_peer(channel, &mut set.rng).unwrap();
+            tablet
+                .put_setting(LINK_FLOOR_SETTING, bytes, &mut set.rng)
+                .unwrap();
+
+            let engine = tablet.sync_engine().unwrap().unwrap();
+            assert_eq!(engine.lamport(), lamport);
+        }
     }
 }

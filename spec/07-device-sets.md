@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 7: Device Sets, History Sync, and Revocation
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -333,8 +333,14 @@ A claim record travels as a device-set control record of §7.5.5, with the
   record with the highest pair (`roster_epoch`, `claim_seq`) that names that
   subject. **[DEV-190]** If two records hold that same pair, a device MUST
   select the lower `signer_id` in byte order. DEV-158 gives the same fold over a
-  roster epoch, and a roster epoch ranks above a claim record at one
-  `roster_epoch`.
+  roster epoch. A roster epoch ranks as `claim_seq` 0 of its own epoch, thus
+  below each claim record that extends it. A signer starts its `claim_seq` at 1
+  in each epoch.
+
+  > *Cause.* A claim record names the hash of the roster epoch that it extends
+  > (`DEV-187`), thus its signer made it after that epoch. With the epoch above
+  > the record, no record could move a subject that the epoch names before the
+  > next device event.
 - **[DEV-191]** A device MUST NOT send more than `OWNER_CLAIM_RATE` claim
   records of scope `0x01` each day. §7.8 gives that value.
   **[DEV-260]** A device MUST count a claim record that holds a claim of scope
@@ -613,6 +619,12 @@ Provision {                      // sealed under the seal key, XChaCha20-Poly130
   contiguous point of `DEV-055` for that peer at that counter. Each record
   after it waits for the new device under `DEV-297`, and a second link
   otherwise leaves a hole of each earlier record.
+
+  **[DEV-364]** The snapshot MUST also carry the `lamport` of the existing
+  device at the time of the snapshot, and the new device MUST start its own
+  `lamport` at that value. A new device that starts at zero gives its first
+  writes a `lamport` below the state of the snapshot. Under `DEV-270` each
+  other device then drops those writes, and no device tells the user.
 
   **[DEV-295]** It MUST NOT carry the recovery code of Part 4 §4.7.1. That
   code opens each later backup, thus a device that the user removes under
@@ -1013,17 +1025,17 @@ MutableItem {                 // the body of kind 0x20 at sub-kind 0x01
 
   That bound is relative to the receiver. The device that owns the channels
   can take two records in turn that are each inside the bound. Its value is
-  then more than 2³² above a device that saw neither. A device that it links
-  later starts at zero, and a device that was behind stays behind. Thus the
-  bound holds at the device that owns the channels, for each record of each
-  other device.
+  then more than 2³² above a device that saw neither, and a device that was
+  behind stays behind. Thus the bound holds at the device that owns the
+  channels, for each record of each other device.
 
   A device that owns no channel MUST take a counted record of the device that
   owns them at any `lamport`. Its own `lamport` starts again from that value.
   Each record of the set reaches such a device through the owner of the
   channels (`DEV-308`), which applied the bound to each write that it took. A
-  new device takes its first `lamport` in this way, from the first record of
-  the device that linked it.
+  new device takes its first `lamport` from the snapshot of its link
+  (`DEV-364`). With a snapshot that holds none, it takes the one of the first
+  record of the device that linked it.
 
   A device MUST NOT let its `lamport` stop at its last value, and it sends no
   counted record when the next value does not exist. A `lamport` counts the
@@ -1136,6 +1148,19 @@ that declares no class.
   does not hold, and a receiver MUST hold a synced record whose subject names
   no conversation until the item comes.
 
+  **[DEV-366]** A receiver MUST hold an item of the table above that belongs
+  to a conversation that it does not hold yet. It MUST apply that item when it
+  holds the conversation. This rule covers the read marker, the mute and the
+  notification setting, the contact name, the pet-avatar, the verification
+  state, the block state, the flags of `DEV-329`, and the draft. A newer item
+  of the same key MUST replace the one that waits. A receiver MUST hold at most
+  1 024 such items, each for 30 days at the most. It MUST hold no item of a
+  contact that `DEV-341` removed.
+
+  > *Cause.* The engine takes an item one time, and no peer sends it again. The
+  > entry of `DEV-294` and the group state of `DEV-298` can come after the item.
+  > A receiver that drops the item then shows a different name or mute for good.
+
   **[DEV-319]** The device that owns the channels MUST publish the item of
   the channel of a contact when it makes the contact. It MUST publish that
   item again at each of these events:
@@ -1236,7 +1261,11 @@ that declares no class.
   or a group whose subject is not the key of the item. A receiver that holds
   the group MUST keep its own row, since its cursors are its own (`DEV-261`).
   A receiver that lacks the group MUST keep each synced record of it, and it
-  MUST apply them in their order when the state arrives.
+  MUST apply them in their order when the state arrives. **[DEV-363]** A
+  receiver MUST keep the item of `DEV-298` in its store until it took the state
+  that the item names, or until each replica lost that object, for 30 days at
+  the most. A fetch that fails for another cause goes again. The publisher
+  sends the item once.
 
   **[DEV-300]** After the re-key of a removal (Part 11 `GRP-345`), the device
   that owns the channels MUST publish, for each group, the new seed and the
@@ -2325,6 +2354,11 @@ channel changes at a revocation.
   the rotation of step 2c is what keeps the revoked device from the records of
   the channel. The revoked device holds the chain keys and no queue to read
   them from.
+
+  **[DEV-365]** The device that owns the channels MUST write that re-key as a
+  debt of each group to its store, in the commit of the epoch. The debt of a
+  group ends when its re-key goes. Thus a device that stops between the epoch
+  and the re-key leaves no group under the keys of the revoked device.
 
 **The rotations of step 2c are a debt of the store.** The device that owns
 the pairwise channels writes the list of its contacts to its store before it

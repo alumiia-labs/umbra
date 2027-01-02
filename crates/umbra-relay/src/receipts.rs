@@ -24,9 +24,16 @@ use crate::{circuits::LinkId, store::StoreFault};
 /// full. A relay that carries more cells in `RECEIPT_RETENTION` keeps its
 /// receipts in a file ([`ReceiptShelf`]).
 const HELD_MAX: usize = 4_096;
-/// The leaves of the cells sent on one link that no receipt covered yet. A
-/// peer that returns no receipt does not hold more than this.
-const SENT_MAX: usize = 4 * RECEIPT_WINDOW as usize;
+/// The leaves of the cells sent on one link that no receipt covered yet, at
+/// most: 2 MiB. At 1 Gbit/s they last for about 270 ms of cells of 512
+/// bytes, thus a far peer returns its receipts in time.
+const SENT_MAX: usize = 64 * RECEIPT_WINDOW as usize;
+/// The leaves of all links together, 64 MiB. Above it a link holds
+/// `SENT_FLOOR` leaves at most. Thus peers that return no receipt fill a
+/// bounded memory, and each other link still gets its receipts.
+const SENT_TOTAL_MAX: usize = 32 * SENT_MAX;
+/// The leaves that one link can hold whatever the other links hold.
+const SENT_FLOOR: usize = 4 * RECEIPT_WINDOW as usize;
 
 struct Window {
     epoch: u64,
@@ -144,6 +151,16 @@ impl Default for Shelf {
     }
 }
 
+/// The cells sent on one link that no receipt covered yet.
+#[derive(Default)]
+struct SentCells {
+    /// The cells before `leaves` whose leaves a bound took. The receipts of
+    /// the peer cover them first, in the order of the link.
+    lost: u64,
+    /// The leaves of the cells after them, the oldest first.
+    leaves: VecDeque<[u8; 32]>,
+}
+
 /// The receipts of one relay.
 #[derive(Default)]
 pub struct ReceiptBook {
@@ -153,8 +170,10 @@ pub struct ReceiptBook {
     taking: BTreeMap<LinkId, Window>,
     /// The next window of each link in the current epoch.
     next_window: BTreeMap<LinkId, (u64, u32)>,
-    /// The leaves of the cells sent on each relay link, the oldest first.
-    sent: BTreeMap<LinkId, VecDeque<[u8; 32]>>,
+    /// The cells sent on each relay link.
+    sent: BTreeMap<LinkId, SentCells>,
+    /// The leaves that `sent` holds on all links.
+    sent_held: usize,
     /// The last epoch for which each link gave a receipt of a window that
     /// was not full. A peer closes one such window in an epoch (`REL-176`).
     partial: BTreeMap<LinkId, u64>,
@@ -220,7 +239,9 @@ impl ReceiptBook {
         self.peers.remove(&link);
         self.taking.remove(&link);
         self.next_window.remove(&link);
-        self.sent.remove(&link);
+        if let Some(sent) = self.sent.remove(&link) {
+            self.sent_held = self.sent_held.saturating_sub(sent.leaves.len());
+        }
         self.partial.remove(&link);
     }
 
@@ -355,17 +376,28 @@ impl ReceiptBook {
         };
 
         let sent = self.sent.entry(link).or_default();
-        if sent.len() >= SENT_MAX {
-            sent.pop_front();
+        let bound = if self.sent_held >= SENT_TOTAL_MAX {
+            SENT_FLOOR
+        } else {
+            SENT_MAX
+        };
+
+        if sent.leaves.len() >= bound {
+            sent.leaves.pop_front();
+            sent.lost = sent.lost.saturating_add(1);
+        } else {
+            self.sent_held = self.sent_held.saturating_add(1);
         }
 
-        sent.push_back(leaf);
+        sent.leaves.push_back(leaf);
     }
 
     /// Takes a receipt that the peer of `link` issued for cells of this
     /// relay: its signature under `identity_pk` of the peer, and its root
     /// over the next `cell_count` leaves that this relay sent (`REL-178`).
-    /// The result says whether the book kept it.
+    /// The result says whether the receipt is the next one of the link. The
+    /// book keeps no receipt of a cell whose leaf a bound took, and no
+    /// receipt at a fault of its shelf.
     pub fn receipt_taken(
         &mut self,
         link: LinkId,
@@ -414,12 +446,16 @@ impl ReceiptBook {
             return false;
         };
 
-        if sent.len() < count {
+        // The receipt covers the lost cells first. A root over a lost leaf
+        // has no check, thus such a receipt gives its count alone.
+        let lost = sent.lost.min(u64::from(receipt.cell_count));
+        let held = count.saturating_sub(usize::try_from(lost).unwrap_or(count));
+        if sent.leaves.len() < held {
             return false;
         }
 
-        let leaves: Vec<[u8; 32]> = sent.iter().take(count).copied().collect();
-        if tree::root(&leaves) != Some(receipt.batch_root) {
+        let leaves: Vec<[u8; 32]> = sent.leaves.iter().take(held).copied().collect();
+        if lost == 0 && tree::root(&leaves) != Some(receipt.batch_root) {
             return false;
         }
 
@@ -434,18 +470,26 @@ impl ReceiptBook {
         // The leaves leave also when the shelf faults. The root of the
         // next receipt starts after them, thus a kept leaf would fail each
         // later receipt of the link.
-        sent.drain(..count);
-        self.shelf
-            .0
-            .keep(KeptReceipt {
+        sent.leaves.drain(..held);
+        sent.lost = sent.lost.saturating_sub(lost);
+        self.sent_held = self.sent_held.saturating_sub(held);
+
+        // A burst leaves a large buffer behind it.
+        let room = sent.leaves.len().saturating_mul(2).max(SENT_FLOOR);
+        sent.leaves.shrink_to(room);
+
+        if lost == 0 {
+            let _ = self.shelf.0.keep(KeptReceipt {
                 issued: false,
                 peer,
                 epoch: receipt.epoch,
                 signed: signed.to_vec(),
                 leaves,
                 at: store_time(now),
-            })
-            .is_ok()
+            });
+        }
+
+        true
     }
 
     /// The receipts that the book holds: those it issued, and those it took.
@@ -759,6 +803,60 @@ mod tests {
         let second = one_cell(1, epoch, &mut rng);
         assert!(!sender.receipt_taken(link, &second, &a, &b_pk, now));
         assert_eq!(sender.held(), (0, 1));
+    }
+
+    #[test]
+    fn a_burst_above_the_bound_loses_its_own_receipts_and_no_later_one() {
+        let mut rng = Rng(4);
+        let (a, b) = ([0xA1; 32], [0xB2; 32]);
+        let b_key = SigningKey::from_seed(Secret::new([7; 32]));
+        let b_pk = b_key.verifying_key().to_bytes();
+        let now = 490_000 * EPOCH_SECONDS + 10;
+
+        let (link, other) = (1, 2);
+        let mut sender = ReceiptBook::default();
+        let mut taker = ReceiptBook::default();
+        sender.set_peer(link, b);
+        sender.set_peer(other, b);
+        taker.set_peer(link, a);
+
+        // Other links fill the bound of the relay, thus this link holds
+        // `SENT_FLOOR` leaves. The cells pass that by one window and a half.
+        sender.sent_held = SENT_TOTAL_MAX;
+        let sent = SENT_FLOOR as u32 + RECEIPT_WINDOW + RECEIPT_WINDOW / 2;
+        let mut receipts = Vec::new();
+        for i in 0..sent {
+            sender.cell_sent(link, &cell(i));
+            receipts.extend(taker.cell_taken(link, &cell(i), &b, &b_key, now, &mut rng));
+        }
+
+        assert_eq!(receipts.len(), 5);
+        assert_eq!(sender.sent[&link].leaves.len(), SENT_FLOOR);
+
+        // The first two windows hold a lost leaf. Each later one is kept.
+        for (receipt, kept) in receipts.iter().zip([0, 0, 1, 2, 3]) {
+            assert!(sender.receipt_taken(link, receipt, &a, &b_pk, now));
+            assert_eq!(sender.held(), (0, kept));
+        }
+
+        assert_eq!(sender.sent[&link].lost, 0);
+        assert_eq!(sender.sent[&link].leaves.len(), RECEIPT_WINDOW as usize / 2);
+
+        // The count of the relay follows each link.
+        assert_eq!(
+            sender.sent_held,
+            SENT_TOTAL_MAX + RECEIPT_WINDOW as usize / 2
+        );
+        sender.link_closed(link);
+        assert_eq!(sender.sent_held, SENT_TOTAL_MAX);
+
+        // With room in the relay a link holds more than the floor.
+        sender.sent_held = 0;
+        for i in 0..=SENT_FLOOR as u32 {
+            sender.cell_sent(other, &cell(i));
+        }
+
+        assert_eq!(sender.sent[&other].lost, 0);
     }
 
     /// A shelf whose each read fails.

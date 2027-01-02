@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 6: Wire Format and Encoding
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -393,8 +393,11 @@ record that arrives takes its push (Part 8 rule `NTF-128`).
   circuit ends it. It MUST stop the pacing clock of that circuit, and it MUST
   NOT send a cell on it. It MUST drop each answer and each place of Part 3
   rule `NET-365` that waits for that clock: a command whose answer drops goes
-  again, and the resume of `WIR-547` sends each `SUB` again. The records of a
-  dropped place stay in their queue. It MUST keep the circuit, the
+  again, and the resume of `WIR-547` sends each `SUB` again. An `IGET` is the
+  exception. Its first fetch took the blob (Part 4 rule `IDN-023`), thus a
+  second `IGET` finds no link. When its `IBLOB` drops, here or under Part 3
+  rule `NET-375`, the invitation is lost and the inviter makes a new one. The
+  records of a dropped place stay in their queue. It MUST keep the circuit, the
   `RelaySession` key of it, and the state of its commands. The first forward
   cell of the client that the relay serves on the circuit starts the pacing
   clock again.
@@ -402,8 +405,8 @@ record that arrives takes its push (Part 8 rule `NTF-128`).
   session. **[WIR-235]** A client MUST increase `resume_count` by one at each
   later resume of that session. **[WIR-236]** A client MUST compute `auth` with
   the derivation above. **[WIR-550]** A client MUST set `sent` to its next
-  `seq`, and `received` to the count of the frames of the relay that it
-  accepted.
+  `seq`. It MUST set `received` to the highest `seq` of the relay that it
+  accepted plus one, or to zero when it accepted no frame.
 - **[WIR-237]** A relay MUST verify `auth` before it binds the connection to the
   session. **[WIR-238]** A relay MUST reject a `SessionResume` whose
   `resume_count` is not above the last value that it accepted. **[WIR-239]** If

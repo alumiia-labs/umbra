@@ -127,7 +127,7 @@ object Notifier {
 
     // Below API 33 the platform defines no POST_NOTIFICATIONS, and its check
     // answers denied; the setting of the user decides there (NTF-014).
-    private fun mayPost(context: Context) =
+    fun mayPost(context: Context) =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED

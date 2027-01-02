@@ -606,10 +606,25 @@ impl Ratchet {
 
     /// Takes a clock movement of the device at `now`. The age of each
     /// skipped key starts again, thus a jump of the device clock deletes no
-    /// key before its record arrives (Part 1 `SCP-019`, `SCP-021`). The
-    /// result says whether the state changed; a client then stores it.
+    /// key before its record arrives (Part 1 `SCP-019`, `SCP-021`). The age
+    /// of the own epoch starts again also. Else a clock that moved back
+    /// would hold the epoch past `EPOCH_SECONDS`. The result says whether
+    /// the state changed; a client then stores it.
     pub fn clock_moved(&mut self, now: u64) -> bool {
-        self.session.clock_moved(now)
+        let mut changed = self.session.clock_moved(now);
+        if self.braid.epoch != 0 {
+            changed |= self.braid.epoch_started_at != now;
+            self.braid.epoch_started_at = now;
+        }
+        changed
+    }
+
+    /// Drops each skipped key older than `SKIP_TTL` at `now` (`CRY-153`).
+    /// The result says whether a key went; a client then stores the state.
+    pub fn prune(&mut self, now: u64) -> bool {
+        let held = self.session.skipped_len();
+        self.session.prune(now);
+        self.session.skipped_len() != held
     }
 
     /// The count of skipped keys that the session holds.

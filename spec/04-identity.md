@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 4: Identity
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -1158,6 +1158,16 @@ that table.
   under Part 12 rule `ATT-138`. **[IDN-099]** After a full write succeeds, a
   client MUST send `CDEL` for each object that the new root does not name.
   **[IDN-100]** A client MUST NOT send `CDEL` for the root of an earlier epoch.
+  **[IDN-205]** The commit that records an object write MUST also record that
+  the root is due, with the credentials of each chunk that the new root names
+  no more. A client MUST write a due root again in its next foreground run,
+  before the next object. It MUST keep the mark and the credentials until the
+  relays hold the root and the store holds each erase.
+
+  > *Cause of `IDN-205`.* A root write replaces the root of the week. A lock, a
+  > lost link, or a kill between the object and its root can thus leave a week
+  > with no root. The schedule of the object already moved at that time.
+  > Without the credentials, the old chunks stay until `BACKUP_TTL`.
 - **The restore.** **[IDN-101]** At a restore, the client MUST fetch the root of
   the current epoch, and then of each earlier epoch. **[IDN-116]** The client
   MUST stop when a root opens under its `backup_key_epoch`, or after
@@ -1174,6 +1184,7 @@ that table.
   > `BACKUP_DESC_REFS` of 7 keeps an entry inside 980 bytes. At level `0x01` one
   > entry addresses 7 × 271 = 1 897 data chunks, which is about 62 MB. That
   > figure is the ceiling of one backup object, and it bounds the opt-in media.
+  > `IDN-203` gives the rule for a store above it.
   > Part 12 §12.3.2 gives the null reference that the second `RelayRef` of a
   > backup ref holds.
 - **The backup object.** A backup object carries rows of the local store of
@@ -1209,6 +1220,28 @@ that table.
   no delete. A delta MUST hold each such row that changed and each such row
   that left since the object before it.
 
+  **[IDN-202]** A row that belongs to one message MUST go into an object only
+  with that message. Such a row is the state of a file, a reaction, a vote, a
+  mark, or a wait for the send. The mark of a moderation whose message did not
+  arrive yet (Part 11 `GRP-082`) goes without one.
+
+  **[IDN-203]** An object that a backup root names MUST hold at most
+  `BACKUP_OBJECT_MAX` bytes before its padding. For a store above that bound, a
+  client MUST leave messages out until the object fits, each with the rows that
+  belong to it. The next message that leaves MUST be the oldest one of the
+  conversation that takes the most bytes of the object. A message that the
+  client leaves out counts as a row that left. A client MUST NOT upload an
+  object that stays above the bound with no message in it.
+
+  **[IDN-204]** A client MUST write a full object in the place of a delta that
+  is above `BACKUP_OBJECT_MAX`, at the time of that delta.
+
+  > *Cause of `IDN-203`.* No root can name a larger object. A client that
+  > uploads it cannot commit it, and its schedule gives the same object again.
+  > One party can send 62 MB of text. With the oldest messages of all
+  > conversations first, that party would take the history of each other
+  > contact out of the backup.
+
   **[IDN-180]** A client MUST NOT put in a backup object a row that holds a
   state of this device alone: a push registration of Part 8, a push token,
   the ingress pin of Part 10, the dead-channel state of Part 3 §3.2.6, the
@@ -1216,10 +1249,10 @@ that table.
   store. A restored device makes each of them again.
 
   **[IDN-186]** A file stays on the device, and a backup object MUST carry the
-  state of each file as one that waits for a tap (Part 14 `IMP-167`), or as
-  one that failed when no descriptor names it. A restored device then fetches
-  the file of a record, sent or received, from its descriptor while the chunks
-  live.
+  state of the file of each message that it carries as one that waits for a tap
+  (Part 14 `IMP-167`), or as one that failed when no descriptor names it. A
+  restored device then fetches the file of a record, sent or received, from its
+  descriptor while the chunks live.
 
   **[IDN-181]** A reader MUST reject an object with a `version` other than
   `0x01`, a `kind` other than the two values, a full object with a delete or a
@@ -1488,6 +1521,7 @@ tells the two apart. `C_user` is 20 bytes and 49 digits. A share is 21 bytes and
 | `BACKUP_TTL` | 180 days, the relay retention of a backup object |
 | `BACKUP_LOOKBACK` | 26 weekly epochs, which is 182 days |
 | `BACKUP_ROOT_ENTRIES` | 31, which is one full object and 30 deltas (§4.7.2) |
+| `BACKUP_OBJECT_MAX` | 61 906 697 bytes, which is 1 897 segments less the marker byte of the padding (§4.7.2) |
 | `BACKUP_DESC_REFS` | 7, the data chunk count above which a backup object uses level `0x01` (§4.7.2) |
 | `HANDLE_KEY_LOOKAHEAD` | 64, the count of rotation counter values that a restore tries above the restored counter (§4.2.4) |
 | `PALETTE_SIZE` | 12 (§4.2.5) |

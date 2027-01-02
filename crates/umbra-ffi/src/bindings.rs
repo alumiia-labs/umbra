@@ -59,7 +59,7 @@ use crate::{
     client::Client,
     draft::{Draft, DRAFT_FILE_MAX},
     groups::{run_groups, GroupCommand, GroupUpdate},
-    runtime::{run_client, Ended, OsRng, Persist, ResumeSlot, Update},
+    runtime::{run_client, Ended, OsRng, Persist, ResumeSlot, Setup, Update},
     sqlite::SqliteBackend,
     transfers::{run_transfers, TransferCommand, TransferUpdate},
     ConversationId, Delivery, Error, Event, MsgRef, Sink,
@@ -1427,9 +1427,11 @@ pub enum FfiEvent {
     /// A contact request arrived on a link or a handle of this device.
     /// [`Handle::contact_requests`] gives it.
     ContactRequest,
-    /// The client refused an invitation command, such as a bundle that does
-    /// not parse.
+    /// The client refused an invitation or an accept, such as a bundle that
+    /// does not parse, or no relay took it.
     Refused,
+    /// No relay took a contact request of the user to a link or a handle.
+    RequestRefused,
     /// The code of a verification ceremony. The two users compare it by
     /// voice or in person (Part 4 §4.5.2).
     VerificationCode {
@@ -1831,8 +1833,9 @@ struct Inner {
     /// The loop count and the forced replacements of the last run, which
     /// the next run continues (Part 10 `REL-172`).
     faults: umbra_core::session::faults::LinkFaults,
-    /// The reports of a transfer run or a group run, which the next run of
-    /// the queues takes (`ATT-119`, `GRP-197`).
+    /// The reports of a transfer run or a group run (`ATT-119`, `GRP-197`).
+    /// The next run of the queues takes each one that the run before it did
+    /// not hold.
     pending_faults: umbra_core::session::faults::LinkFaults,
     /// The report queues of the manifest of the last run.
     report_queue_count: u32,
@@ -2224,8 +2227,8 @@ enum TransferWork {
     /// (`DEV-298`).
     GroupState(crate::ConversationId),
     /// The state of a group that another device of the set published, by
-    /// the subject of the group.
-    GroupFetch([u8; 32]),
+    /// the subject of the group and the hash of the item that names it.
+    GroupFetch([u8; 32], [u8; 32]),
     /// One step of the link of a device, by the number of its link.
     Link {
         /// The link.
@@ -3042,10 +3045,23 @@ impl Inner {
         }
     }
 
+    /// Takes the link-fault reports of a transfer run or of a group run
+    /// (`ATT-119`, `GRP-197`). The run of the queues that is up sends them,
+    /// because an authority drops a report of an old epoch (`REL-170`). They
+    /// stay here too, for a run that ends before it sends them.
+    fn take_link_faults(&mut self, held: umbra_core::session::faults::LinkFaults) {
+        self.pending_faults.absorb(held.clone());
+        self.pending_faults.tick(unix_now());
+
+        if let Some(running) = &self.bridge {
+            let _ = running.take_faults(held);
+        }
+    }
+
     /// Takes one answer of the group task into the store.
     fn end_group(&mut self, update: GroupUpdate) {
         if let GroupUpdate::Faults(held) = update {
-            self.pending_faults.absorb(*held);
+            self.take_link_faults(*held);
             return;
         }
 
@@ -3511,8 +3527,8 @@ impl Inner {
             let tag = self.next_tag(TransferWork::GroupState(conversation));
             self.send_transfer(TransferCommand::UploadBackup { tag, plain });
         }
-        while let Some((subject, descriptor)) = self.client.take_group_fetch() {
-            let tag = self.next_tag(TransferWork::GroupFetch(subject));
+        while let Some((subject, item, descriptor)) = self.client.take_group_fetch(unix_now()) {
+            let tag = self.next_tag(TransferWork::GroupFetch(subject, item));
             self.send_transfer(TransferCommand::DownloadBackup { tag, descriptor });
         }
     }
@@ -3530,9 +3546,20 @@ impl Inner {
             .transfer_tags
             .values()
             .any(|work| matches!(work, TransferWork::Backup(_) | TransferWork::BackupRoot(_)));
-        if is_running || self.client.directory_epoch().unwrap_or(0) == 0 {
+        let epoch = self.client.directory_epoch().unwrap_or(0);
+        if is_running || epoch == 0 {
             return;
         }
+
+        // IDN-205: a root that did not reach its relays goes before the next
+        // object, and in the foreground as each backup write (`IDN-080`).
+        if self.is_foreground {
+            if let Ok(Some(root)) = self.client.backup_root_due(epoch, &mut OsRng) {
+                self.write_backup_root(root);
+                return;
+            }
+        }
+
         let Ok(Some(due)) = self.client.backup_due(unix_now(), self.is_foreground) else {
             return;
         };
@@ -3541,6 +3568,19 @@ impl Inner {
         self.send_transfer(TransferCommand::UploadBackup {
             tag,
             plain: due.plain,
+        });
+    }
+
+    fn write_backup_root(&mut self, root: crate::client::RootWrite) {
+        let tag = self.next_tag(TransferWork::BackupRoot(root.erase));
+        // ATT-138: the root of the week replaces the one before it.
+        self.send_transfer(TransferCommand::WriteHandle {
+            tag,
+            handle: root.handle,
+            cred: root.cred,
+            read_pk: root.read_pk,
+            chunk: root.chunk,
+            replaces: true,
         });
     }
 
@@ -3854,7 +3894,7 @@ impl Inner {
     /// deletion took since has no row, and its result goes nowhere.
     fn end_transfer(&mut self, update: TransferUpdate) {
         if let TransferUpdate::Faults(held) = update {
-            self.pending_faults.absorb(*held);
+            self.take_link_faults(*held);
             return;
         }
 
@@ -3972,7 +4012,6 @@ impl Inner {
         let mut dead_work = Vec::new();
         let mut restore_step = None;
         let mut backup_root = None;
-        let mut backup_erase = Vec::new();
 
         match update {
             TransferUpdate::Progress { tag, done, total } => {
@@ -3992,8 +4031,12 @@ impl Inner {
                 }
             }
             TransferUpdate::HandleWritten { tag, relays } => match transfer_tags.remove(&tag) {
-                // IDN-099: the new root is there, and the old objects go.
-                Some(TransferWork::BackupRoot(erase)) => backup_erase = erase,
+                // IDN-099: the new root is there, and the old objects go. A
+                // store that does not take this keeps the root due, and the
+                // next write of it ends here again.
+                Some(TransferWork::BackupRoot(erase)) => {
+                    let _ = client.backup_root_written(&erase, &mut OsRng);
+                }
                 Some(TransferWork::DeadWrite {
                     conversation,
                     week,
@@ -4203,9 +4246,9 @@ impl Inner {
                 }
                 // DEV-299: the group of another device is here, and this
                 // device reads it from now on.
-                Some(TransferWork::GroupFetch(subject)) => {
+                Some(TransferWork::GroupFetch(subject, item)) => {
                     moved = client
-                        .apply_group_state(&subject, &plain, &mut OsRng)
+                        .group_fetched(&subject, &item, &plain, unix_now(), &mut OsRng)
                         .is_ok();
                 }
                 // DEV-239: each record of the object counts as a record of
@@ -4289,6 +4332,15 @@ impl Inner {
                 Some(TransferWork::GroupState(conversation)) => {
                     client.group_state_failed(conversation);
                 }
+                // DEV-363: the state goes again while a replica can hold it.
+                Some(TransferWork::GroupFetch(subject, item)) => {
+                    client.group_fetch_ended(&subject, &item, is_gone, unix_now());
+                }
+                // GRP-327: no later fetch finds a snapshot that is gone,
+                // thus the admission failed and the contact can offer again.
+                Some(TransferWork::Admit { from, group_id }) if is_gone => {
+                    let _ = client.fail_group_admit(from, &group_id, &mut OsRng);
+                }
                 // DEV-240: the paced resend brings each record.
                 Some(TransferWork::CatchUpIn(channel)) => {
                     let _ = client.catch_up_failed(channel);
@@ -4310,23 +4362,7 @@ impl Inner {
             self.send_dead_work(step);
         }
         if let Some(root) = backup_root {
-            let tag = self.next_tag(TransferWork::BackupRoot(root.erase));
-            // ATT-138: the root of the week replaces the one before it.
-            self.send_transfer(TransferCommand::WriteHandle {
-                tag,
-                handle: root.handle,
-                cred: root.cred,
-                read_pk: root.read_pk,
-                chunk: root.chunk,
-                replaces: true,
-            });
-        }
-        for credential in backup_erase {
-            self.send_transfer(TransferCommand::Erase {
-                chunk_id: credential.chunk_id,
-                cred: credential.cred,
-                relays: credential.relays,
-            });
+            self.write_backup_root(root);
         }
         if let Some(step) = restore_step {
             self.restore_step(step);
@@ -4625,7 +4661,8 @@ impl Inner {
                 // The link takes the bundle before the queue of events.
                 NetEvent::DeviceInvitation(_) => continue,
                 NetEvent::DeviceLinked(_) => FfiEvent::DeviceLinked,
-                NetEvent::Refused => FfiEvent::Refused,
+                NetEvent::Refused(Setup::Hello) => FfiEvent::RequestRefused,
+                NetEvent::Refused(_) => FfiEvent::Refused,
                 NetEvent::ContactRequest => FfiEvent::ContactRequest,
             });
         }
@@ -5162,8 +5199,8 @@ fn init_store_from(
     let client = match made {
         Ok(client) => client,
         Err(error) => {
-            // A header with no rows would open as an empty device, and the
-            // backup would not come back. The next try starts with no files.
+            // No header wraps the key of these rows, thus they open no more.
+            // The next try starts with no files.
             let _ = remove_store_files(&config.database_path);
             return Err(error);
         }
@@ -5196,11 +5233,14 @@ fn make_store_from(
         &mut OsRng,
     )?;
 
+    // IDN-183, DEV-287: the header goes last. A process that ends before it
+    // leaves a file with no header, and the next start is a first launch
+    // again. A header before the rows would open as an empty device, or as
+    // a linked device that owns the channels.
+    fill(&mut client)?;
     headers
         .set_header(client.header())
         .map_err(|_| FfiError::Storage)?;
-
-    fill(&mut client)?;
     Ok(client)
 }
 
@@ -5699,7 +5739,6 @@ impl Handle {
             pending_grants,
             accepts_waiting,
             invitation_host,
-            pending_faults,
             online_since,
             ..
         } = &mut *inner;
@@ -5871,10 +5910,7 @@ impl Handle {
                     client.wake_changed();
                 }
             }
-            Update::Faults(held) => {
-                *faults = (**held).clone();
-                faults.absorb(core::mem::take(pending_faults));
-            }
+            Update::Faults(held) => *faults = (**held).clone(),
             // NET-178: the push binding of a queue that ended goes with it.
             Update::QueueEnded(queue) => {
                 let _ = client.unbind_queue(queue, &mut OsRng);
@@ -5952,18 +5988,20 @@ impl Handle {
                             flush_logged(running, client);
                         }
                     }
-                    // The node refused a command, which can be the invite of
-                    // a grant. A grant that stayed would take the next
-                    // invitation of the user, thus each one goes. The row
-                    // of its introduction waits for the user again.
-                    NetEvent::Refused => {
-                        pending_grants.clear();
-
-                        // The node gives no name of the command that it
-                        // refused. The oldest accept keeps its row, and the
-                        // user accepts it again.
-                        accepts_waiting.pop_front();
-                        net_events.push_back(NetEvent::Refused);
+                    NetEvent::Refused(setup) => {
+                        match setup {
+                            // The invite can be the one of a grant. A grant
+                            // that stayed would take the next invitation of
+                            // the user, thus each one goes. The row of its
+                            // introduction waits for the user again.
+                            Setup::Invitation => pending_grants.clear(),
+                            // The update does not name the accept. The oldest
+                            // one keeps its row, and the user accepts it
+                            // again.
+                            Setup::Accept => drop(accepts_waiting.pop_front()),
+                            Setup::Device | Setup::Hello => {}
+                        }
+                        net_events.push_back(NetEvent::Refused(setup));
                     }
                     // The relay holds no blob for a link. Only the offer
                     // of an introduction is an accept by a link here, and
@@ -9703,7 +9741,106 @@ guard relay1.example.org"
     }
 
     #[test]
-    fn a_restore_that_fails_after_its_header_leaves_no_store() {
+    fn a_process_that_ends_inside_a_restore_leaves_no_store_that_opens() {
+        let (handle, directory) = open("restore-kill");
+        let upload = locked(&handle.inner)
+            .client
+            .backup_due(unix_now(), true)
+            .unwrap()
+            .unwrap();
+        let backup = crate::client::RestoredBackup::assemble(&[upload.plain]).unwrap();
+        drop(handle);
+        let database_path = directory.join("restored.db").to_str().unwrap().to_owned();
+        let config = Config {
+            database_path: database_path.clone(),
+            argon2_floor_ms: 60_000,
+        };
+
+        // IDN-183, DEV-287: the rows are not complete before the end of the
+        // fill. A file with no header is a first launch at the next start.
+        let made = init_store_from(
+            config,
+            Arc::new(Keystore),
+            passphrase(),
+            &backup,
+            |client| {
+                assert!(!store_has_header(database_path.clone()));
+                client.apply_restore(&backup, &mut OsRng)?;
+                assert!(!store_has_header(database_path.clone()));
+                Ok(())
+            },
+        );
+        assert!(made.is_ok());
+        assert!(store_has_header(database_path));
+
+        drop(made);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_report_of_another_run_goes_to_the_run_that_is_up_and_waits_for_the_next() {
+        use umbra_core::session::faults::LinkFaults;
+
+        let (handle, directory) = open("link-faults");
+        let (commands, mut taken) = mpsc::unbounded_channel();
+        let mut report = LinkFaults::default();
+        report.relay_failed(&[[1; 32], [2; 32], [3; 32]], unix_now());
+        {
+            let mut inner = locked(&handle.inner);
+            inner.bridge = Some(Bridge::new(commands, BTreeMap::new()));
+            inner.end_transfer(TransferUpdate::Faults(Box::new(report)));
+        }
+
+        // ATT-119: the node that sends the reports takes this one now.
+        let given = match taken.try_recv() {
+            Ok(crate::runtime::Command::Faults(given)) => given,
+            _ => panic!("the run took no report"),
+        };
+        assert!(given.due().is_some());
+
+        // The counts of that node replace the ones of the view. A run that
+        // ended before it held the report leaves it to the next run.
+        let run = locked(&handle.inner).run;
+        for _ in 0..2 {
+            handle.on_update(run, Update::Faults(Box::default()));
+        }
+        assert!(locked(&handle.inner).pending_faults.due().is_some());
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_refused_hello_ends_no_grant_and_no_accept() {
+        let (handle, directory) = open("refused-setup");
+        let (commands, _taken) = mpsc::unbounded_channel();
+        let run = {
+            let mut inner = locked(&handle.inner);
+            inner.bridge = Some(Bridge::new(commands, BTreeMap::new()));
+            inner.pending_grants.push_back([1; 16]);
+            inner.note_accept(AcceptRow::Introduction([2; 16]));
+            inner.run
+        };
+        let held = || {
+            let inner = locked(&handle.inner);
+            (inner.pending_grants.len(), inner.accepts_waiting.len())
+        };
+
+        // Each refusal ends the wait of its own kind of command alone.
+        handle.on_update(run, Update::Refused(Setup::Hello));
+        handle.on_update(run, Update::Refused(Setup::Device));
+        assert_eq!(held(), (1, 1));
+        handle.on_update(run, Update::Refused(Setup::Accept));
+        assert_eq!(held(), (1, 0));
+        handle.on_update(run, Update::Refused(Setup::Invitation));
+        assert_eq!(held(), (0, 0));
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_restore_that_fails_leaves_no_store() {
         let (handle, directory) = open("restore-header");
         let upload = locked(&handle.inner)
             .client
@@ -9718,7 +9855,6 @@ guard relay1.example.org"
             argon2_floor_ms: 60_000,
         };
 
-        // The fill runs after the write of the header.
         let failed = init_store_from(config, Arc::new(Keystore), passphrase(), &backup, |_| {
             Err(FfiError::Storage)
         });
@@ -9979,6 +10115,52 @@ guard relay1.example.org"
         inner.client.lock();
         inner.stop_network_if_locked();
         assert!(inner.held_erasures.is_empty());
+        drop(inner);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_backup_root_is_due_until_its_handle_is_written() {
+        let (handle, directory) = open("backup-root");
+        let mut inner = locked(&handle.inner);
+        let epoch = 168 * 3_000;
+        let uploaded = umbra_core::attach::transfer::Uploaded {
+            descriptor: umbra_wire::descriptor::FileDescriptor {
+                level: umbra_wire::descriptor::Level::Data,
+                file_key: umbra_crypto::secret::Secret::new([1; 32]),
+                file_nonce: [2; 24],
+                commit: [3; 32],
+                digest: [4; 32],
+                media_seconds: 0,
+                padded_size: 0,
+                mime_class: 0,
+                pixel_w: 0,
+                pixel_h: 0,
+                refs: Vec::new(),
+            },
+            credentials: Vec::new(),
+        };
+        let due = inner.client.backup_due(unix_now(), true).unwrap().unwrap();
+        let root = inner
+            .client
+            .backup_uploaded(due.pending, &uploaded, epoch, &mut OsRng)
+            .unwrap();
+
+        // A stop of the run ends the write with no answer.
+        inner.next_tag(TransferWork::BackupRoot(root.erase));
+        inner.end_stopped_work();
+        assert!(inner.transfer_tags.is_empty());
+        let root = inner.client.backup_root_due(epoch, &mut OsRng).unwrap();
+
+        // IDN-205: the write that the relays took ends the mark.
+        let tag = inner.next_tag(TransferWork::BackupRoot(root.unwrap().erase));
+        inner.end_transfer(TransferUpdate::HandleWritten {
+            tag,
+            relays: Vec::new(),
+        });
+        let root = inner.client.backup_root_due(epoch, &mut OsRng).unwrap();
+        assert!(root.is_none());
         drop(inner);
         drop(handle);
         let _ = std::fs::remove_dir_all(&directory);

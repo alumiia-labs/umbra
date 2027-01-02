@@ -11,7 +11,8 @@
 # android/app/build.gradle.kts).
 #
 # Needs: the build-tools 35 or newer of the Android SDK (ANDROID_HOME, or the
-# SDK of Android Studio). An older zipalign has no -P option.
+# SDK of Android Studio). An older zipalign has no -P option. apksigner needs
+# Java (JAVA_HOME, or `java` in the PATH).
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -63,8 +64,15 @@ fi
 
 if ! certs="$("$apksigner" verify --print-certs "$apk" 2>&1)"; then
     # An APK with no signature installs on no device, thus it is no risk here.
-    echo "Signer: apksigner did not verify $apk, thus there is no signer to check."
-    exit 0
+    if printf '%s\n' "$certs" | grep -Eq '^ERROR: (Missing META-INF/MANIFEST\.MF|No JAR signatures)'; then
+        echo "Signer: $apk has no signature, thus there is no signer to check."
+        exit 0
+    fi
+
+    # Each other fault, as a machine with no Java, leaves the signer unknown.
+    printf '%s\n' "$certs" >&2
+    echo "Signer: apksigner cannot check $apk." >&2
+    exit 1
 fi
 if printf '%s\n' "$certs" | grep -q 'CN=Android Debug' \
     && printf '%s\n' "$report" | grep -Eq 'lib/(arm64-v8a|armeabi-v7a)/'; then

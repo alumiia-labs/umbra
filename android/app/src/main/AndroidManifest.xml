@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <!-- Direct mode holds its own connection with no push, thus it asks for the battery exemption. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- NTF-156: the watch of Direct mode starts again after a restart of the device. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- The scanner of an invitation and of a safety number. A device with
          no camera pastes a link and compares a short code. -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -94,6 +96,16 @@
         <receiver
             android:name=".CarrierDismissed"
             android:exported="false" />
+
+        <!-- NTF-156: the platform alone sends these two events. -->
+        <receiver
+            android:name=".WatchStarter"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Part 8 §8.3: the fixed clock of Private mode. -->
         <receiver

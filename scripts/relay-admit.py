@@ -93,7 +93,13 @@ def parse(text):
         if line == "descriptor=":
             facts["descriptor"] = base64.b64decode("".join(lines[index + 1 :]), validate=True)
             break
+        if not line:
+            continue
+
         name, _, value = line.partition("=")
+        # A second line of one name would hide the first one from the owner.
+        if name in facts:
+            raise ValueError(f"the request holds two lines of {name}")
         facts[name] = value
 
     missing = [name for name in FACTS + ["descriptor"] if not facts.get(name)]
@@ -421,6 +427,7 @@ def self_test():
         ("a new relay", sample_request("a", "home-2"), "wrote home-2.desc"),
         ("the same request again", sample_request("a", "home-2"), "held home-2.desc"),
         ("a new address of the relay", sample_request("a", "home-2", 2, public=moved), "wrote home-2.desc"),
+        ("two lines of one fact", sample_request("a", "home-2").replace("\nclass=", "\nnote=x\roperator=eve\nclass="), "two lines of operator"),
         ("an older descriptor of the relay", sample_request("a", "home-2", 1), "holds a newer descriptor"),
         ("its relay_id under another name", sample_request("a", "home-3"), "under another name"),
         ("another relay under its name", sample_request("b", "home-2"), "holds another relay"),

@@ -61,8 +61,12 @@ fn build() -> Value {
         })
         .collect();
 
+    let secret = EpochSecret::new(Secret::new(EPOCH_SECRET));
+    let state = secret.start(&GROUP_ID, EPOCH, START_SLOT);
+
     // A dense tag vector from member 0 at slot t_e + 2, counter 1.
     let slot = START_SLOT + 2;
+    let record_key = state.record_key(slot).unwrap();
     let app = b"hello group";
     let hash = app_hash(app);
     let fields = RecordTag {
@@ -73,6 +77,7 @@ fn build() -> Value {
         counter: 1,
         roster_epoch: ROSTER_EPOCH,
         app_hash: &hash,
+        record_key: &record_key,
     };
     let mut tags = [[0u8; TAG_LEN]; 3];
     for (j, tag) in tags.iter_mut().enumerate().skip(1) {
@@ -88,8 +93,6 @@ fn build() -> Value {
     }
 
     // The slot chain of the epoch.
-    let secret = EpochSecret::new(Secret::new(EPOCH_SECRET));
-    let state = secret.start(&GROUP_ID, EPOCH, START_SLOT);
     let record_keys: Vec<Value> = (0..3)
         .map(|k| {
             json!({
@@ -106,7 +109,6 @@ fn build() -> Value {
     let plaintext = body.clone();
 
     let nonce = [0x0a; 12];
-    let record_key = state.record_key(slot).unwrap();
     let tag = seal_record(&record_key, &nonce, &GROUP_ID, EPOCH, slot, &mut body).unwrap();
     let mut check = body.clone();
     open_record(

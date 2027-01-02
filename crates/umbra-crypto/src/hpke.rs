@@ -50,7 +50,7 @@ pub trait KemSuite {
     fn decap(pair: &Self::Pair, enc: &[u8]) -> Result<Secret<32>, Error>;
 }
 
-/// `UMBRA-KEM` as the HPKE KEM, under kem_id `0x0001` of Part 5 §5.4.
+/// `UMBRA-KEM` as the HPKE KEM, under kem_id `0x0001` of Part 5 §5.10.
 pub struct UmbraKem;
 
 impl KemSuite for UmbraKem {

@@ -141,7 +141,8 @@
 //!
 //! A fault of a relay of another operator leaves that relay out of the
 //! root, and the standard error says why. The run goes on, thus one bad
-//! line from a request stops no manifest. Of two lines with one `relay_id`,
+//! line from a request stops no manifest. A relay that copies the `family_id`
+//! of another operator is such a fault (`REL-235`). Of two lines with one `relay_id`,
 //! the first one stays, and the relays of the own operator come first. A
 //! fault of a relay of the own operator stops the run.
 //!
@@ -161,7 +162,15 @@
 //! signs a second root for the epoch. Use it to take a relay out now, and
 //! accept that warning. The `class_state` file and the `admission_state`
 //! file change only when a root goes out, thus a pending root in the file is
-//! a published one.
+//! a published one. A run that stopped between the manifest and the
+//! `admission_state` file leaves no line of a new relay. The next run then
+//! takes that line from the manifest.
+//!
+//! A file of the verdicts, the results, the classes, or the pending roots
+//! that is not there yet is empty. A run stops when such a file does not
+//! read, and when a line of the verdicts or of a state file does not parse.
+//! An empty file in its place would list an expelled relay again, and it would
+//! start each admission again.
 //!
 //! The `sybil_history` line starts the Sybil detection of Part 10 §10.7.2.
 //! When a root goes out, the signer adds the relay set of that root to the
@@ -242,6 +251,28 @@ fn write_whole(path: &Path, bytes: &[u8], secret: bool) -> Result<(), &'static s
         .map_err(|_| "a file does not take its bytes")?;
 
     std::fs::rename(&temporary, path).map_err(|_| "a file does not take its name")
+}
+
+/// The bytes of the file at `path`, or none when no such file exists. Each
+/// other fault is an error, thus no caller takes a fault for a new file.
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(fault) if fault.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(fault) => {
+            eprintln!("{}: {fault}", path.display());
+            Err("a file of the signer is there and does not read")
+        }
+    }
+}
+
+/// As `read_if_there`, as text. A file that does not exist yet is empty.
+fn read_held(path: &Path) -> Result<String, &'static str> {
+    let bytes = read_if_there(path)?.unwrap_or_default();
+    String::from_utf8(bytes).map_err(|_| {
+        eprintln!("{}: the file is no text", path.display());
+        "a file of the signer holds no text"
+    })
 }
 
 fn keygen(dir: &Path, keyset_epoch: u64) -> Result<(), &'static str> {
@@ -456,7 +487,7 @@ fn rotate(
     let link = umbra_core::directory::keychain::sign_keyset(&old_keys, &new_keyset, &mut OsRng)
         .map_err(|_| "the new key set does not sign")?;
 
-    let held = std::fs::read(chain).ok();
+    let held = read_if_there(chain)?;
     let mut links: Vec<&[u8]> = match &held {
         Some(bytes) => umbra_core::directory::keychain::links(bytes)
             .map_err(|_| "the key chain file does not parse")?,
@@ -594,9 +625,11 @@ fn measurer_cert(
 /// `class_state` file holds them: `<relay_id in hex> <class> <epoch>`.
 type ClassState = std::collections::BTreeMap<[u8; 32], Staged>;
 
-fn read_class_state(text: &str) -> ClassState {
+/// The class state of `text`, or none when a line does not parse.
+fn read_class_state(text: &str) -> Option<ClassState> {
     text.lines()
-        .filter_map(|line| {
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
             let mut words = line.split_whitespace();
             let relay = hex::read_array::<32>(words.next()?)?;
             let class = words.next()?.parse().ok()?;
@@ -754,9 +787,11 @@ struct PendingRoot {
 /// <epoch>`.
 type AdmissionState = std::collections::BTreeMap<[u8; 32], PendingRoot>;
 
-fn read_admission_state(text: &str) -> AdmissionState {
+/// The admission state of `text`, or none when a line does not parse.
+fn read_admission_state(text: &str) -> Option<AdmissionState> {
     text.lines()
-        .filter_map(|line| {
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
             let mut words = line.split_whitespace();
             let relay = hex::read_array::<32>(words.next()?)?;
             let root = hex::read_array::<32>(words.next()?)?;
@@ -778,6 +813,28 @@ fn admission_state_text(state: &AdmissionState) -> String {
             )
         })
         .collect()
+}
+
+/// Adds to `state` each relay that the manifest `published` lists as pending
+/// and that `state` does not hold. The signer writes the manifest before the
+/// state, thus a run that stopped between the two leaves such a relay. The
+/// next root would else count as its first pending root (`REL-060`).
+fn add_published(state: &mut AdmissionState, published: &RelayManifest<'_>) {
+    let Ok(root) = DirectoryRoot::parse(published.root) else {
+        return;
+    };
+    let first = PendingRoot {
+        root: layer_seed(published.root),
+        epoch: root.epoch,
+    };
+
+    for proven in &published.entries {
+        if let Ok(entry) = RelayEntry::parse(proven.entry) {
+            if entry.pending() {
+                state.entry(entry.descriptor.relay_id).or_insert(first);
+            }
+        }
+    }
 }
 
 /// How a root lists one relay.
@@ -851,6 +908,52 @@ fn next_admission_state(
             Some((*relay_id, first))
         })
         .collect()
+}
+
+/// The expelled relay or the removed link of one line of the verdict file, or
+/// none when the line does not parse.
+fn read_verdict(line: &str) -> Option<(Option<[u8; 32]>, Option<LinkRemoval>)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let relay = |word: &str| hex::read_array::<32>(word);
+
+    match words.as_slice() {
+        [] | ["held", ..] => Some((None, None)),
+        ["expel", expelled] => Some((Some(relay(expelled)?), None)),
+        // An earlier authority tool wrote no epoch. The life of such a
+        // removal ended long ago.
+        ["link", one, other] => relay(one).and(relay(other)).map(|_| (None, None)),
+        ["link", one, other, epoch] => {
+            let removal = LinkRemoval::of(epoch.parse().ok()?, relay(one)?, relay(other)?);
+            Some((None, Some(removal)))
+        }
+        _ => None,
+    }
+}
+
+/// The expelled relays and the removed links of the verdict file `text`. The
+/// authority tool adds one line for each verdict, thus the last line can be
+/// one that it did not end yet. Each other line that does not parse is an
+/// error: it can be a verdict, and the root would list an expelled relay
+/// again (`REL-083`).
+fn read_verdicts(text: &str) -> Result<(Vec<[u8; 32]>, Vec<LinkRemoval>), &'static str> {
+    let mut expelled = Vec::new();
+    let mut removed = Vec::new();
+
+    for line in text.split_inclusive('\n') {
+        match read_verdict(line) {
+            Some((relay, link)) => {
+                expelled.extend(relay);
+                removed.extend(link);
+            }
+            None if line.ends_with('\n') => {
+                eprintln!("this line of the verdicts does not parse: {}", line.trim());
+                return Err("a line of the verdicts does not parse");
+            }
+            None => {}
+        }
+    }
+
+    Ok((expelled, removed))
 }
 
 /// Whether the verdict `removal` is inside its life at `epoch`
@@ -983,6 +1086,62 @@ fn descriptor_of<'a>(
     Ok(descriptor)
 }
 
+/// The `relay_id` and the `family_id` of each entry of `manifest`.
+fn families_of(manifest: &RelayManifest<'_>) -> Vec<([u8; 32], [u8; 32])> {
+    manifest
+        .entries
+        .iter()
+        .filter_map(|proven| RelayEntry::parse(proven.entry).ok())
+        .map(|entry| (entry.descriptor.relay_id, entry.descriptor.family_id))
+        .collect()
+}
+
+/// The `operator_id` that each nonzero `family_id` belongs to (`REL-235`).
+type FamilyHolders = std::collections::BTreeMap<[u8; 32], [u8; 32]>;
+
+/// The operator of each family of `relays`, which holds the relays of the own
+/// operator first. `published` holds the families of the last root, and
+/// `admission` the first pending root of each relay of another operator. The
+/// order of the lines alone would give a family to an admitted operator that
+/// later copies the value of a newer one.
+fn family_holders(
+    relays: &[&Admitted],
+    is_own: impl Fn(&Admitted) -> bool,
+    own_operator: Option<[u8; 32]>,
+    expelled: &[[u8; 32]],
+    published: &[([u8; 32], [u8; 32])],
+    admission: &AdmissionState,
+) -> FamilyHolders {
+    let mut first = std::collections::BTreeMap::new();
+
+    for (line, relay) in relays.iter().enumerate() {
+        let Ok(descriptor) = descriptor_of(relay, own_operator, &[]) else {
+            continue;
+        };
+        let (relay_id, family_id) = (descriptor.relay_id, descriptor.family_id);
+        if family_id == [0; 32] || expelled.contains(&relay_id) {
+            continue;
+        }
+
+        let pending_since = admission.get(&relay_id).map_or(u64::MAX, |held| held.epoch);
+        let rank = (
+            !is_own(relay),
+            !published.contains(&(relay_id, family_id)),
+            pending_since,
+            line,
+        );
+        let held = first.entry(family_id).or_insert((rank, relay.operator_id));
+        if rank < held.0 {
+            *held = (rank, relay.operator_id);
+        }
+    }
+
+    first
+        .into_iter()
+        .map(|(family_id, (_, operator_id))| (family_id, operator_id))
+        .collect()
+}
+
 /// The entry of `relay` in the root of `run.epoch`, or none for a relay
 /// that this root does not list.
 fn entry_for(
@@ -993,6 +1152,15 @@ fn entry_for(
     class_state: &mut ClassState,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     let relay_id = descriptor.relay_id;
+
+    // REL-148: the root lists the relay, and each client ignores its entry.
+    if descriptor.valid_after > run.epoch {
+        eprintln!(
+            "{}: the descriptor starts at the later epoch {}, and no client takes the relay \
+             before it; check the clock of the relay",
+            relay.file, descriptor.valid_after
+        );
+    }
 
     // An outside ingress relay gets its flag after 14 days. The signer
     // checks its offer now, thus the fault does not wait 14 days.
@@ -1156,9 +1324,12 @@ fn watch_for_sybils(
     observation: Observation,
 ) -> Result<(), &'static str> {
     // A file that does not exist yet holds no observation.
-    let text = std::fs::read_to_string(history_file).unwrap_or_default();
+    let bytes = read_if_there(history_file)?.unwrap_or_default();
+    let held = String::from_utf8(bytes)
+        .ok()
+        .and_then(|text| sybil::read_history(&text));
 
-    let mut history = match sybil::read_history(&text) {
+    let mut history = match held {
         Some(history) => history,
         None => {
             // A person can still read the old file, and the detection
@@ -1243,27 +1414,13 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
                 }
             },
             Some(("verdicts", value)) => {
-                // A file that does not exist yet holds no verdict.
-                let held = std::fs::read_to_string(value).unwrap_or_default();
-                expelled.extend(
-                    held.lines()
-                        .filter_map(|line| line.strip_prefix("expel "))
-                        .filter_map(|relay| hex::read_array::<32>(relay.trim())),
-                );
-                removed.extend(held.lines().filter_map(|line| {
-                    let mut words = line.strip_prefix("link ")?.split_whitespace();
-                    let (one, other) = (
-                        hex::read_array::<32>(words.next()?)?,
-                        hex::read_array::<32>(words.next()?)?,
-                    );
-                    let epoch = words.next()?.parse().ok()?;
-                    Some(LinkRemoval::of(epoch, one, other))
-                }));
+                let (relays, links) = read_verdicts(&read_held(Path::new(value))?)?;
+                expelled.extend(relays);
+                removed.extend(links);
             }
             Some(("results", value)) => {
-                // A file that does not exist yet holds no result. A line
-                // that the measurer did not end yet parses as none.
-                let held = std::fs::read_to_string(value).unwrap_or_default();
+                // A line that the measurer did not end yet parses as none.
+                let held = read_held(Path::new(value))?;
                 results
                     .get_or_insert_with(Vec::new)
                     .extend(held.lines().filter_map(ClassResult::parse));
@@ -1309,7 +1466,10 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
     // through the chain alone, thus the signer signs under the set that
     // the chain ends at, and under the first set before any rotation. A
     // key directory of no rotation would leave each client with no network.
-    let chain = keychain.as_ref().and_then(|path| std::fs::read(path).ok());
+    let chain = match &keychain {
+        Some(path) => read_if_there(path)?,
+        None => None,
+    };
     let newest = match &chain {
         Some(bytes) => umbra_core::directory::keychain::links(bytes)
             .map_err(|_| "the key chain file does not parse")?
@@ -1363,7 +1523,8 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
         (Some(_), None) => {
             return Err("a results line needs a line: class_state=<file of the listed classes>")
         }
-        (_, Some(path)) => read_class_state(&std::fs::read_to_string(path).unwrap_or_default()),
+        (_, Some(path)) => read_class_state(&read_held(path)?)
+            .ok_or("a line of the class_state file does not parse")?,
         (None, None) => ClassState::new(),
     };
 
@@ -1373,13 +1534,24 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
     let is_own = |relay: &Admitted| {
         !relay.outside && own_operator.is_none_or(|own| own == relay.operator_id)
     };
-    let admission_held = match &admission_state_file {
-        Some(path) => read_admission_state(&std::fs::read_to_string(path).unwrap_or_default()),
+    let mut admission_held = match &admission_state_file {
+        Some(path) => read_admission_state(&read_held(path)?)
+            .ok_or("a line of the admission_state file does not parse")?,
         None if relays.iter().any(|relay| !is_own(relay)) => return Err(
             "a relay of another operator needs a line: admission_state=<file of the pending roots>",
         ),
         None => AdmissionState::new(),
     };
+
+    // The last root that went out, of this epoch or of an earlier one.
+    let held = read_if_there(&out.join("manifest"))?;
+    let last_manifest = held
+        .as_deref()
+        .and_then(|bytes| RelayManifest::parse(bytes).ok());
+    if let Some(last) = &last_manifest {
+        add_published(&mut admission_held, last);
+    }
+    let published_families = last_manifest.as_ref().map(families_of).unwrap_or_default();
 
     // REL-188: the dense-subgraph search over the removed links of their
     // life expels each relay that it peels.
@@ -1429,6 +1601,15 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
         })
         .collect();
 
+    let family_holders = family_holders(
+        &ordered,
+        is_own,
+        own_operator,
+        &expelled,
+        &published_families,
+        &admission_held,
+    );
+
     let run = SignRun {
         epoch,
         results: results.as_deref(),
@@ -1455,6 +1636,14 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
         seen.push(relay_id);
         if !own {
             outside.push(relay_id);
+        }
+
+        // REL-235: the operator that the directory listed first with a
+        // family keeps it. A relay of the own operator always stays.
+        let holder = family_holders.get(&descriptor.family_id);
+        if !own && holder.is_some_and(|operator_id| *operator_id != relay.operator_id) {
+            say_left_out(relay, "it holds the family_id of another operator");
+            continue;
         }
 
         let entry = match entry_for(&run, relay, &descriptor, own, &mut class_state) {
@@ -1571,7 +1760,6 @@ fn sign_at(settings: &str, force: bool, now: u64) -> Result<(), &'static str> {
 
     // REL-160: an epoch takes one root. A second run inside the epoch leaves
     // the first root in its place, with or without a changed relay set.
-    let held = std::fs::read(out.join("manifest")).ok();
     match published(held.as_deref(), &manifest) {
         Published::Same if !force => {
             println!("epoch={epoch} kept=same the root of this epoch is published already");
@@ -1725,8 +1913,18 @@ mod tests {
             .collect()
     }
 
-    /// The signed descriptor of the relay `seed`.
+    /// The signed descriptor of the relay `seed`, in a family of its own.
     fn descriptor(seed: u8, relay_roles: u8, chunk_store_gib: u32) -> Vec<u8> {
+        descriptor_in(seed, relay_roles, chunk_store_gib, [seed; 32])
+    }
+
+    /// The signed descriptor of the relay `seed` in the family `family_id`.
+    fn descriptor_in(
+        seed: u8,
+        relay_roles: u8,
+        chunk_store_gib: u32,
+        family_id: [u8; 32],
+    ) -> Vec<u8> {
         let mut host = [0u8; umbra_core::directory::descriptor::HOST_LEN];
         host[..9].copy_from_slice(b"localhost");
 
@@ -1740,7 +1938,7 @@ mod tests {
             host,
             asn: u32::from(seed),
             jurisdiction: *b"US",
-            family_id: [seed; 32],
+            family_id,
             capacity_class: 1,
             roles: relay_roles,
             chunk_store_gib,
@@ -1922,6 +2120,174 @@ mod tests {
         read_admission_state(
             &std::fs::read_to_string(home.join("admission_state")).unwrap_or_default(),
         )
+        .unwrap()
+    }
+
+    /// Writes the descriptor of the chain relay `seed` in the family
+    /// `family_id` into `home`, in the place of an earlier one.
+    fn write_family(home: &Path, seed: u8, family_id: [u8; 32]) {
+        let bytes = descriptor_in(seed, roles::QUEUE | roles::CHAIN, 0, family_id);
+        std::fs::write(home.join(format!("relay-{seed}.desc")), bytes).unwrap();
+    }
+
+    #[test]
+    fn a_relay_that_copies_the_family_of_another_operator_is_in_no_root() {
+        on_a_signing_stack(|| {
+            let home = signer_home();
+            let chain_roles = roles::QUEUE | roles::CHAIN;
+            let (own_line, own_id) = relay_line(&home, 1, chain_roles, "home", "exit");
+            let (early_line, early_id) = relay_line(&home, 2, chain_roles, "mallory", "middle");
+            let (bob_line, bob_id) = relay_line(&home, 3, chain_roles, "bob", "middle");
+            let (second_line, second_id) = relay_line(&home, 4, chain_roles, "bob", "middle");
+            let (late_line, late_id) = relay_line(&home, 5, chain_roles, "carol", "middle");
+            write_results(&home, &[], 500_000);
+            let ids_at = |lines: &[&str], epoch| {
+                let settings = write_settings(&home, lines);
+                sign_at(&settings, false, at(epoch)).unwrap();
+                let listed: Vec<[u8; 32]> = published_in(&home).0.into_keys().collect();
+                listed
+            };
+            let sorted = |mut ids: Vec<[u8; 32]>| {
+                ids.sort_unstable();
+                ids
+            };
+
+            // Two relays of one operator share a family. A later relay that
+            // copies it stays out, and so does a copy of the own family.
+            let (early, bob) = (outside(&early_line), outside(&bob_line));
+            let (second, late) = (outside(&second_line), outside(&late_line));
+            write_family(&home, 4, [3; 32]);
+            write_family(&home, 5, [3; 32]);
+            let lines = [&*own_line, &*early, &*bob, &*second, &*late];
+            let kept = sorted(vec![own_id, early_id, bob_id, second_id]);
+            assert_eq!(ids_at(&lines, 500_000), kept);
+            write_family(&home, 5, [1; 32]);
+            assert_eq!(ids_at(&lines, 500_001), kept);
+
+            // REL-209: zero bytes are no family.
+            write_family(&home, 1, [0; 32]);
+            write_family(&home, 5, [0; 32]);
+            let each = sorted(vec![own_id, early_id, bob_id, second_id, late_id]);
+            assert_eq!(ids_at(&lines, 500_002), each);
+
+            // A relay with an earlier line and an earlier first pending root
+            // copies the family later. The last root lists the value under
+            // the other operator, which keeps it.
+            write_family(&home, 2, [3; 32]);
+            let without_early = sorted(vec![own_id, bob_id, second_id, late_id]);
+            assert_eq!(ids_at(&lines, 500_003), without_early);
+            assert_eq!(ids_at(&lines, 500_004), without_early);
+
+            // The relay with its own family comes back, and it kept its
+            // first pending root.
+            write_family(&home, 2, [2; 32]);
+            assert_eq!(ids_at(&lines, 500_005), each);
+            let first = admission_state_in(&home).get(&early_id).copied().unwrap();
+            assert_eq!(first.epoch, 500_000);
+
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_state_file_that_does_not_read_stops_the_run() {
+        on_a_signing_stack(|| {
+            let home = signer_home();
+            let chain_roles = roles::QUEUE | roles::CHAIN;
+            let (own_line, own_id) = relay_line(&home, 1, chain_roles, "home", "exit");
+            let (other_line, other_id) = relay_line(&home, 2, chain_roles, "alice", "middle");
+            let verdicts = home.join("verdicts");
+            let verdict_line = format!("verdicts={}", verdicts.display());
+            let settings =
+                write_settings(&home, &[&own_line, &outside(&other_line), &verdict_line]);
+            let first = 500_000;
+
+            // No file of the verdicts and no state file is there yet.
+            sign_at(&settings, false, at(first)).unwrap();
+            assert!(published_in(&home).0.contains_key(&other_id));
+            let state = admission_state_in(&home);
+
+            // An unfinished last line of the authority tool stops nothing.
+            let expel = format!("expel {}\n", hex::write(&other_id));
+            std::fs::write(&verdicts, format!("{expel}expel 0a1b")).unwrap();
+            sign_at(&settings, false, at(first + 1)).unwrap();
+            assert!(!published_in(&home).0.contains_key(&other_id));
+
+            // A file that does not read, a file that is no text, and a whole
+            // line that does not parse each stop the run. Before this, the
+            // root listed the expelled relay again.
+            for name in ["verdicts", "results", "class_state", "admission_state"] {
+                let path = home.join(name);
+                let good = std::fs::read(&path).ok();
+                let _ = std::fs::remove_file(&path);
+
+                std::fs::create_dir(&path).unwrap();
+                assert!(sign_at(&settings, false, at(first + 2)).is_err(), "{name}");
+                std::fs::remove_dir(&path).unwrap();
+
+                std::fs::write(&path, [0xff, b'\n']).unwrap();
+                assert!(sign_at(&settings, false, at(first + 2)).is_err(), "{name}");
+
+                if name != "results" {
+                    std::fs::write(&path, "expel 0a1b\n").unwrap();
+                    assert!(sign_at(&settings, false, at(first + 2)).is_err(), "{name}");
+                }
+
+                std::fs::remove_file(&path).unwrap();
+                if let Some(good) = good {
+                    std::fs::write(&path, good).unwrap();
+                }
+            }
+
+            assert_eq!(admission_state_in(&home), state);
+            sign_at(&settings, false, at(first + 2)).unwrap();
+            let (listed, _) = published_in(&home);
+            assert!(listed.contains_key(&own_id) && !listed.contains_key(&other_id));
+
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_stop_before_the_admission_state_keeps_the_first_pending_root() {
+        on_a_signing_stack(|| {
+            let home = signer_home();
+            let chain_roles = roles::QUEUE | roles::CHAIN;
+            let (own_line, _) = relay_line(&home, 1, chain_roles, "home", "exit");
+            let (other_line, other_id) = relay_line(&home, 2, chain_roles, "alice", "middle");
+            let settings = write_settings(&home, &[&own_line, &outside(&other_line)]);
+            let first = 500_000;
+            write_results(&home, &[], first);
+
+            sign_at(&settings, false, at(first)).unwrap();
+            let state = admission_state_in(&home);
+            assert!(state.contains_key(&other_id));
+
+            // The run stopped after the manifest and before this file.
+            std::fs::remove_file(home.join("admission_state")).unwrap();
+            sign_at(&settings, false, at(first) + 60).unwrap();
+            sign_at(&settings, false, at(first + 1)).unwrap();
+            assert_eq!(admission_state_in(&home), state);
+
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_line_of_the_verdicts_parses_or_stops_the_run() {
+        let (one, other) = (hex::write(&[1; 32]), hex::write(&[2; 32]));
+
+        // The line of a link with no epoch is of an earlier authority tool.
+        let text = format!(
+            "held {one},{other},{one}\nexpel {one}\n\nlink {one} {other} 7\nlink {one} {other}\n"
+        );
+        let removal = LinkRemoval::of(7, [1; 32], [2; 32]);
+        assert_eq!(read_verdicts(&text), Ok((vec![[1; 32]], vec![removal])));
+
+        // Two lines that ran together hold a verdict.
+        assert!(read_verdicts(&format!("expel 0aexpel {one}\n")).is_err());
+        assert!(read_verdicts(&format!("link {one} {other} x\n")).is_err());
+        assert_eq!(read_verdicts("exp"), Ok((Vec::new(), Vec::new())));
     }
 
     #[test]
@@ -2270,7 +2636,8 @@ mod tests {
             assert_eq!(listed.get(&tested_id), Some(&chain_relay));
             assert!(listed.get(&untested_id).unwrap().pending);
             let state =
-                read_class_state(&std::fs::read_to_string(home.join("class_state")).unwrap());
+                read_class_state(&std::fs::read_to_string(home.join("class_state")).unwrap())
+                    .unwrap();
             assert_eq!(state.get(&tested_id).unwrap().class, 0);
             assert!(!state.contains_key(&untested_id));
 
@@ -2571,7 +2938,10 @@ mod tests {
         assert_eq!(later, next);
 
         // The file holds the same state.
-        assert_eq!(read_admission_state(&admission_state_text(&later)), later);
+        assert_eq!(
+            read_admission_state(&admission_state_text(&later)),
+            Some(later)
+        );
     }
 
     #[test]
@@ -2740,7 +3110,7 @@ mod tests {
         );
 
         // The state file holds the class and the epoch of the last step.
-        let read = read_class_state(&class_state_text(&state));
+        let read = read_class_state(&class_state_text(&state)).unwrap();
         assert_eq!(read, state);
         assert_eq!(
             read.get(&relay),

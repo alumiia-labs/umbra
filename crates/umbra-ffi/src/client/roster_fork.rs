@@ -217,7 +217,13 @@ impl<B: Backend, E: SecureElement> Client<B, E> {
             .filter(|device| !head.revoked.contains(device))
             .copied()
             .collect();
-        self.put_roster(bytes, rng)?;
+
+        // §7.7 step 2: a rival that wins owes what a successor owes.
+        let owed = self.revocation_writes(&gone)?;
+        self.put_roster_with(bytes, owed, rng)?;
+        if !gone.is_empty() {
+            self.ask_rotations_again();
+        }
         for device in gone {
             self.end_sync_channel(device, rng)?;
         }

@@ -418,7 +418,7 @@ impl Session {
         let mixed = reader.u32()?;
 
         let count = usize::try_from(reader.u32()?).map_err(|_| Error::Length)?;
-        // CRY-023: `MAX_STORED` bounds a stored form, and a form above it
+        // CRY-153: `MAX_STORED` bounds a stored form, and a form above it
         // is a fault.
         if count > MAX_STORED {
             return Err(Error::Ratchet);

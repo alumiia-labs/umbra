@@ -562,6 +562,7 @@ fn group_records() -> Value {
         counter: 1,
         roster_epoch: 1,
         app_hash: &hash,
+        record_key: &record_key,
     };
 
     let mut tags = vec![0u8; 36];

@@ -28,7 +28,7 @@ OTHER_PASSPHRASE = "staple battery horse"
 
 def unlock(device, passphrase=PASSPHRASE):
     device.type("unlock_passphrase", passphrase)
-    device.back()
+    device.hide_keyboard()
     device.tap("unlock_open")
 
 
@@ -41,7 +41,7 @@ def setup(device):
     device.wait("unlock_open", 60)
     device.type("unlock_passphrase", PASSPHRASE)
     device.type("unlock_confirm", PASSPHRASE)
-    device.back()
+    device.hide_keyboard()
     device.tap("unlock_open")
 
     device.wait("tabs_chats", 60)
@@ -93,7 +93,7 @@ def gone(device, tag, text, timeout=30):
 
 def name_contact(device, name):
     device.type("name_field", name, timeout=90)
-    device.back()
+    device.hide_keyboard()
     device.tap("name_save")
     device.wait("chat_input")
 
@@ -132,7 +132,7 @@ def change_passphrase(device, old, new):
     device.type("passphrase_current", old)
     device.type("passphrase_new", new)
     device.type("passphrase_confirm", new)
-    device.back()
+    device.hide_keyboard()
     device.tap_node(device.scroll_to("passphrase_save"))
 
     # The view closes when the store holds the new key.
@@ -165,7 +165,7 @@ def connect(inviter, accepter, inviter_name, accepter_name):
     accepter.tap("tabs_add")
     accepter.tap("add_use_invitation")
     accepter.type("accept_link", link)
-    accepter.back()
+    accepter.hide_keyboard()
     accepter.tap("accept_continue")
 
     name_contact(accepter, inviter_name)
@@ -461,7 +461,7 @@ def scenario_poll(devices):
     alice.type_more("Tea")
     alice.tap_node(second)
     alice.type_more("Coffee")
-    alice.back()
+    alice.hide_keyboard()
     alice.tap_node(alice.scroll_to("poll_send"))
 
     bob.tap("poll_choice", timeout=60, text="Coffee")
@@ -540,9 +540,45 @@ def scenario_screen_block(devices):
     alice.wait("tabs_chats", 60)
     alice.wait_secure(False)
 
+    # A view that shows a secret keeps the block on.
+    alice.tap("tabs_settings")
+    alice.tap_node(alice.scroll_to("settings_passphrase"))
+    alice.wait("passphrase_current")
+    alice.wait_secure(True)
+    alice.back()
+    alice.wait_secure(False)
+
+    alice.tap_node(alice.scroll_to("settings_devices"))
+    alice.tap("devices_link")
+    alice.wait("link_ticket", 60)
+    alice.wait_secure(True)
+    home(alice)
+    alice.wait_secure(False)
+
     alice.tap("tabs_settings")
     alice.tap_node(alice.scroll_to("settings_screen_block"))
     alice.wait_secure(True)
+
+
+def scenario_draft(devices):
+    """A draft survives the end of the process while its chat is on the screen."""
+    alice = devices[0]
+    open_chat(alice, "Bob")
+    alice.type("chat_input", "a draft that waits")
+    # The app writes the draft after 5 s with no change of the text.
+    time.sleep(10)
+
+    # A force stop gives the view no stop event, as the auto-lock.
+    alice.stop()
+    alice.start()
+    alice.wait("unlock_open", 60)
+    unlock(alice)
+    alice.wait("tabs_chats", 60)
+    open_chat(alice, "Bob")
+    alice.wait("chat_input", 30, text="a draft that waits")
+
+    alice.tap("chat_send")
+    alice.wait("chat_bubble_out", 20, text="a draft that waits")
 
 
 def scenario_passphrase(devices):
@@ -587,7 +623,7 @@ def scenario_group(devices):
     alice.tap("tabs_add")
     alice.tap("add_new_group")
     alice.type("group_name", "Trio")
-    alice.back()
+    alice.hide_keyboard()
     alice.tap("group_create")
     alice.wait("chat_input", 60)
 
@@ -602,12 +638,16 @@ def scenario_group(devices):
 def scenario_handle(devices):
     """A request to a handle makes a contact (Part 9 §9.6)."""
     alice, carol = devices[0], devices[2]
+    # The auto-lock closes a store that is idle for 15 minutes.
+    if carol.visible("unlock_open"):
+        unlock(carol)
+        carol.wait("tabs_chats", 60)
     home(carol)
     carol.tap("tabs_profile")
     carol.tap_node(carol.scroll_to("profile_handle"))
     # The directory adds a number, thus the name needs no other mark.
     carol.type("handle_name", "carol")
-    carol.back()
+    carol.hide_keyboard()
     carol.tap("handle_claim")
     carol.wait("handle_copy", 180)
     handle = next(node.get("text") for node in carol.nodes() if (node.get("text") or "").startswith("@carol"))
@@ -616,7 +656,7 @@ def scenario_handle(devices):
     alice.tap("tabs_add")
     alice.tap("add_use_invitation")
     alice.type("accept_link", handle)
-    alice.back()
+    alice.hide_keyboard()
 
     # A new handle shows in the directory at its next epoch, thus the request goes again.
     deadline = time.monotonic() + 180
@@ -699,12 +739,12 @@ def link(alice, tablet):
 
     tablet.type("join_passphrase", PASSPHRASE)
     tablet.type("join_confirm", PASSPHRASE)
-    tablet.back()
+    tablet.hide_keyboard()
     tablet.tap("join_next")
     if tablet.visible("join_paste_instead"):
         tablet.tap("join_paste_instead")
     tablet.type("join_ticket", ticket)
-    tablet.back()
+    tablet.hide_keyboard()
     tablet.tap("join_link")
 
     shown = tablet.text("join_code", 90)
@@ -829,7 +869,7 @@ def scenario_restore(devices):
     bob.type("restore_code", code)
     bob.type("restore_passphrase", PASSPHRASE)
     bob.type("restore_confirm", PASSPHRASE)
-    bob.back()
+    bob.hide_keyboard()
     bob.tap_node(bob.scroll_to("restore_start"))
     bob.wait("tabs_chats", 300)
 
@@ -845,6 +885,21 @@ def scenario_restore(devices):
     bubble(alice, "chat_bubble_in", "after the restore", 60)
     send(alice, "an answer after the restore")
     bubble(bob, "chat_bubble_in", "an answer after the restore", 60)
+
+
+def scenario_watch_after_update(devices):
+    """NTF-156: the watch of a locked client runs again after an update, with no view."""
+    alice = devices[0]
+    home(alice)
+    alice.tap("tabs_settings")
+    alice.tap_node(alice.scroll_to("settings_notifications"))
+    alice.tap("delivery_choice_direct")
+    lock(alice)
+    alice.shell("input keyevent KEYCODE_HOME")
+    alice.wait_service("DeliveryService")
+
+    alice.install(APK)
+    alice.wait_service("DeliveryService")
 
 
 SCENARIOS = [
@@ -867,6 +922,7 @@ SCENARIOS = [
     ("receipts arrive", scenario_receipts_arrive, 2),
     ("lock", scenario_lock, 2),
     ("screen block", scenario_screen_block, 2),
+    ("draft", scenario_draft, 2),
     ("passphrase", scenario_passphrase, 2),
     ("offline", scenario_offline, 2),
     ("group", scenario_group, 2),
@@ -878,6 +934,7 @@ SCENARIOS = [
     ("device removal", scenario_device_removal, 3),
     ("removal while closed", scenario_removal_while_closed, 3),
     ("restore", scenario_restore, 2),
+    ("watch after update", scenario_watch_after_update, 2),
 ]
 
 
@@ -908,6 +965,11 @@ def main():
                 traceback.print_exc()
             for at, device in enumerate(devices):
                 device.screenshot(f"fail-{name.replace(' ', '-')}-{at}.png")
+                # The screen block makes that picture black.
+                try:
+                    print(f"      {device.serial}: {summary(device.nodes())}", flush=True)
+                except Fault as no_dump:
+                    print(f"      {no_dump}", flush=True)
 
     sys.exit(1 if failed else 0)
 

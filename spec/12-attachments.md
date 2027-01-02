@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 12: Attachments and Large Objects
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -365,7 +365,9 @@ The four rules below hold at a retrieval.
    purpose of a directory diff.
 2. **[ATT-010]** If `relay_hint` matches no relay in the current consensus, the
    client MUST treat that replica as unreachable. **[ATT-011]** The client MUST
-   then try another replica under §12.4.
+   then try another replica under §12.4. **[ATT-211]** A client MUST treat a
+   `relay_id` that the current consensus does not hold in the same way, and it
+   MUST NOT count that replica as a `CGET` with no answer.
 3. **[ATT-012]** If `relay_hint` matches two or more relays in the current
    consensus, the client MUST treat that replica as unresolvable. **[ATT-013]**
    The client MUST then try another replica under §12.4.
@@ -1090,8 +1092,9 @@ Three rules bound the failure that stays.
    failure to the user and MUST name the file.
 
    A replica whose `relay_hint` resolves to no relay is out of reach under
-   `ATT-010`, and it is no statement that its chunk is gone. Thus a fetch that
-   such a replica stops is a failure that the user can try again.
+   `ATT-010`, and so is a `relay_id` under `ATT-211`. That is no statement
+   that its chunk is gone. Thus a fetch that such a replica stops is a failure
+   that the user can try again.
 
    `CHUNK_LIFE_MAX` after the client took the record of the file, no relay
    holds a chunk of it. A fetch that fails from then on is the failure of this

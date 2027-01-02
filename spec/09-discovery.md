@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 9: Discovery, Handles, and Key Transparency
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -636,6 +636,11 @@ auditor holds the intent of the holder.
     - A tombstone at the version after the held one retires the entry.
       While the log shows the held version, the client sends the tombstone
       again.
+    - A tombstone that the directory refuses as stale keeps its mark, until
+      the log shows a tombstone. The directory gives that answer also when it
+      lost the challenge at a new start, or when the time of the challenge
+      ended (`DIS-194`). The label is then live, and a client that ends its
+      queue at that answer leaves a live entry that nobody reads.
 
     > *Cause.* Without this check, no holder reads its own entry. A directory
     > under an order can then insert a key under a handle. Each stranger
@@ -675,12 +680,24 @@ auditor holds the intent of the holder.
     The client MUST keep each set that it took in its store, and it MUST
     reject the head under `DIS-060` when no such set reaches the hash of the
     head.
+18. **[DIS-207]** A client MUST keep, beside the set that it took under
+    `DIS-199`, the SHA3-256 of the canonical key set that its build ships. At
+    a build that ships another set, the client MUST drop the kept set and each
+    head that it retained under `DIS-063`, and it MUST start from the shipped
+    set. The `keyset_epoch` of a kept set gives it no standing.
 
 > *Cause.* A rotation that no client can fetch makes each head after it fail
 > `DIS-060` at each client. Each lookup then fails until a new build ships
 > the new set. The chain of signed sets comes from the directory, and the
 > signers of each set sign the next one, thus the directory cannot add a set
 > of its own.
+>
+> Two leaked keys of a set sign a chain of any length, and a head of any
+> `tree_size`. Without `DIS-207` a device that took them keeps them above the
+> set of each later build, and `DIS-061` then rejects each honest head. Part 10
+> `REL-200` gives the same rule for a `DirectoryKeySet`. The cost is the
+> rollback protection of `DIS-061` for the first head after such a build. A
+> build that ships the same set keeps each head.
 
 Two signers rotate the third out when an auditor stops, disputes, or receives
 a legal order. Thus the loss of one signer costs one rotation and not the
@@ -690,17 +707,17 @@ directory.
 `SignedTreeHead` that passes rules 5 to 11. The loss of one signer does not put
 a client in that state, because two signers suffice. The loss of two does.
 
-18. **[DIS-067]** In the degraded read, a client MUST complete a lookup of
+19. **[DIS-067]** In the degraded read, a client MUST complete a lookup of
     §9.4. **[DIS-068]** In the degraded read, a client MUST show the result of
     a lookup as unverified. The client verifies the signatures of the head
     under `DIS-058` to `DIS-060` and its proofs under `DIS-053`, and it
     applies `DIS-061`. It MUST NOT retain that head under `DIS-063`, and it
     MUST NOT take the key of an issuer of Part 13 §13.5 under that head.
-19. **[DIS-069]** In the degraded read, a client MUST NOT send the hello of
+20. **[DIS-069]** In the degraded read, a client MUST NOT send the hello of
     §9.6 step 2 without an explicit user confirmation.
-20. **[DIS-070]** In the degraded read, a client MUST NOT replace a held
+21. **[DIS-070]** In the degraded read, a client MUST NOT replace a held
     `HK_pub` with a resolved value that differs.
-21. **[DIS-071]** In the degraded read, a client MUST NOT show a split-view
+22. **[DIS-071]** In the degraded read, a client MUST NOT show a split-view
     warning under `DIS-034`. The client holds no accepted head to compare
     against.
 

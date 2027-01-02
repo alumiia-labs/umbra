@@ -22,6 +22,7 @@ protocol or the code. Do not use UMBRA where a failure puts a person at risk.
 | `deploy/` | One relay of your own (`deploy/relay`, `deploy/helm/umbra-relay`), and the Ansible playbooks of the servers of the network. |
 | `site/` | The web site of the invitation links. |
 | `brand/` | The logo files. |
+| `docs/` | Design proposals. They are not normative. |
 | `scripts/` | The build scripts and the check scripts. |
 | `tests/` | The test vectors, the fixtures, and the end-to-end tests on emulators (`tests/e2e`). |
 

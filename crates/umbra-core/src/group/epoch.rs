@@ -600,7 +600,9 @@ impl EpochStore {
     ///
     /// A supplied secret under which a member other than its supplier
     /// writes takes the place of the current one, which stays as the
-    /// alternate.
+    /// alternate. It gives that place back when a member writes under the
+    /// other secret. No field names the rotator of a supplied secret, thus
+    /// the index rule cannot order the two.
     pub fn confirm(&mut self, sender: u16, under_alternate: bool) -> bool {
         let held = if under_alternate {
             self.alternate.as_mut()
@@ -611,11 +613,13 @@ impl EpochStore {
             return false;
         };
         held.confirmed = true;
+        let is_supplied = held.supplied;
 
-        if under_alternate
-            && held.supplied
-            && self.current.as_ref().is_some_and(EpochState::holds_secret)
-        {
+        let takes_place = self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.holds_secret() && (is_supplied || current.supplied));
+        if under_alternate && takes_place {
             core::mem::swap(&mut self.current, &mut self.alternate);
             return true;
         }
@@ -1471,10 +1475,18 @@ mod tests {
         assert_eq!(store.current().unwrap().rotator(), 5);
         assert!(store.confirm(7, true));
         assert!(store.current().unwrap().is_supplied());
-        assert!(!store.confirm(7, true));
+        assert!(!store.confirm(7, false));
 
-        // The record of the rotator of that secret names its rotator, and
-        // the index rule runs again: index 5 is below index 9.
+        // A record of that member under the other secret gives the place
+        // back, and the next one under the supplied secret takes it again.
+        assert!(store.confirm(7, true));
+        assert_eq!(store.current().unwrap().rotator(), 5);
+        assert!(store.confirm(7, true));
+        assert!(store.current().unwrap().is_supplied());
+
+        // The record of the rotator of that secret names its rotator. The
+        // group holds the two secrets, and the index rule runs again: index
+        // 5 is below index 9.
         store.install(state(2, 3, 9, now)).unwrap();
         assert_eq!(store.current().unwrap().rotator(), 5);
         assert!(!store.current().unwrap().is_supplied());
@@ -1557,6 +1569,16 @@ mod tests {
         // The same record again changes nothing.
         assert_eq!(late.install(state(2, 2, 5, now)), Err(Error::Stale));
         assert!(late.current().unwrap().is_supplied());
+
+        // A record of the rotator of the other secret proves no second
+        // holder. A record of another member shows that the group holds
+        // that secret, and the supplied one gives its place back.
+        assert!(!late.confirm(5, true));
+        assert!(late.current().unwrap().is_supplied());
+        assert!(late.confirm(7, true));
+        assert_eq!(late.current().unwrap().rotator(), 5);
+        assert!(!late.current().unwrap().is_supplied());
+        assert!(!late.confirm(7, false));
     }
 
     /// An epoch state of `epoch` under `seed` from the start slot `start`.

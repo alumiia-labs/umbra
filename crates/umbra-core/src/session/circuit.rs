@@ -139,6 +139,12 @@ impl CircuitSession {
         self.pending.len()
     }
 
+    /// The handle of each command that an answer or a `NACK` can still name.
+    pub fn open_handles(&self) -> impl Iterator<Item = u64> + '_ {
+        let watched = self.watched.iter().map(|(_, handle)| *handle);
+        self.pending.values().copied().chain(watched)
+    }
+
     /// Whether a command waits for a cell.
     pub fn has_ready(&self) -> bool {
         !self.batcher.is_empty()

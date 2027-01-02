@@ -1,8 +1,8 @@
 # UMBRA Protocol Specification — Part 3: Network Architecture
 
 **Status:** Draft
-**Version:** 0.62.0
-**Date:** 2026-11-20
+**Version:** 0.63.0
+**Date:** 2027-01-01
 
 ---
 
@@ -44,7 +44,7 @@ Thus UMBRA spends seconds and does not spend gigabytes.
 | **Queue Relay** | The project or a third party | Queue IDs, ciphertext, delivery time. For a group queue (§3.2.7): that the queue exists, the count of reader sessions and of writer sessions, the arrival time and the bucket of each record, the member count at each rotation from the slot count of the epoch-key record, and the notifier count | Client IP address (when chained), identities, content. For a group queue: the membership list, the identity or the pairwise queue of any member, the sender of a record, and the content of a record |
 | **Chain Relay** | The project or a third party | Adjacent hop addresses, cell time | Queue IDs, content, endpoints |
 | **Ingress Relay** | The project or a third party | Client IP address, cell time, cell sizes, and the count of the circuits of the client. v1 holds one client class, the native client, and the web class of §3.8.1 comes with the deferred web client | Destination queue, content, contact graph |
-| **Notification Relay (NDR)** | The project only (refer to Part 8) | Push handles, blinded tokens in transit | Queue-to-token binding, content |
+| **Notification Relay (NDR)** | The project, or a deployment that operates its own (Part 8 `NTF-109`) | Push handles, blinded tokens in transit. In Periodic mode: the push token of each device, which it stores (Part 8 `NTF-150`) | Queue-to-token binding, content |
 | **Directory Authority** | Seven legal persons under separate control (Part 10 §10.5.1) | Relay descriptors, measurements | Nothing about users |
 
 **[NET-001]** One physical server MAY implement more than one role.
@@ -198,6 +198,7 @@ has to verify. These objects are relay descriptors and directory documents.
 | Parameter | Value | Note |
 | --- | --- | --- |
 | `QUEUE_QUOTA` | 256 messages | **[NET-016]** The relay MUST reject more than this number. **[NET-017]** The relay MUST signal the quota |
+| `QUEUE_RECORDS_MAX` | 256 MiB of records in the pairwise queues of one relay together | **[NET-382]** A relay MUST reject a `SEND` above this bound with `BUSY`, and it MUST drop a deposit of Part 6 rule `WIR-526` above it with no sign. A record that expired can count until the next sweep of the relay. The bound holds no share for one queue, and Part 15 §15.3 states the residual |
 | `MSG_TTL` | **45 days** | Undelivered messages expire. The 14 days of Session is too short, because a restore then recovers almost nothing. The floor is 21 days. 45 days is the same as the media window of Signal, and U6 needs it. Stored ciphertext is not compellable identity data, thus the retention cost is storage and not exposure. |
 | `STORE_TIME_GRAIN` | 3 600 s | The unit of each time in the store of a relay (`NET-301`) |
 | `QUEUE_IDLE_TTL` | 60 days | The relay deletes a queue with no activity. **[NET-195]** A relay MUST count an accepted `SEND` and a `SUB` on a queue as activity. **[NET-196]** A relay MUST NOT count a `COVER` as activity |
@@ -544,6 +545,8 @@ gets a `NACK` with reason `REJECTED` MUST make a new queue for that contact, as
 at a rotation. The relay holds no such queue, thus no record of the peer reaches
 the client there. The address of the new queue goes to the peer in a record of
 kind `0x33`, and the blob of rule 7 carries it when that record does not arrive.
+A queue that the relay lost in the grace of `NET-177` ends that grace, and the
+client makes the next queue at once.
 
 The new queue of this rule and of `NET-182` goes to the first relay of this
 list that the relay set holds:
@@ -794,6 +797,7 @@ make a new session over the pairwise identities, which a restore keeps.
   That record MUST carry the `guard_seq` and the secret `R` of the newest
   renewal guard that the client holds for that contact under `NET-354`. A
   client that holds no guard for that contact sends the form with no proof.
+  `NET-330` gives the form for a candidate address.
 
   It MUST keep the bundle and its prekey until the handshake ends, across a
   restart, as it keeps an invitation. It MUST send the bundle again at the
@@ -812,6 +816,20 @@ make a new session over the pairwise identities, which a restore keeps.
   It MUST NOT run a second one for the same contact while one runs. One runs
   from the `NEW` of its queue on, thus a second bundle that comes before the
   `IDS` starts none.
+- **[NET-384]** A client MUST keep the newest bundle that `NET-355` permits
+  with no question and that comes while a handshake of `NET-327` runs for that
+  contact. It MUST drop a second copy of the bundle that the running handshake
+  answers. It MUST run the handshake of the kept bundle when the running one
+  ends. The kept bundle ends `INVITE_TTL` after its arrival.
+
+  If a relay answers flight 1 with `REJECTED` or `VERSION`, the client MUST end
+  that handshake. The queue that the bundle names is then gone, and no flight 2
+  comes. The client MUST NOT start more than two handshakes of `NET-327` for
+  one contact in one hour. An answer of the user to the question of `NET-355`
+  starts one above that bound. A later bundle waits as a kept one. If a new
+  guard of the contact arrives while a bundle waits for its handshake, the
+  client MUST ask its user for that bundle under `NET-355`. An earlier answer
+  of the user ends there.
 - **[NET-328]** If the channels of both parties are stale, the party whose
   pairwise X25519 key is the lower as a big-endian integer MUST answer the
   bundle of the other, and the other MUST drop the bundle that it gets.
@@ -823,8 +841,10 @@ make a new session over the pairwise identities, which a restore keeps.
   each queue of the old channel under the delay and the store rule of
   `NET-178`. The client MUST then end each other renewal of that contact. It
   MUST then send again the records that `NET-193` names, inside its
-  two bounds. The contact keeps its conversation, its verification state,
-  and its identifier in the store.
+  two bounds. It MUST NOT send a waiting record of kind `0x33` of the old
+  channel on the new one, because that address names a queue that ends. The
+  contact keeps its conversation, its verification state, and its identifier in
+  the store.
 
 > *Cause of `NET-325` to `NET-329`.* A restore that seals on the ratchet of the
 > backup uses message keys again, which breaks the confidentiality of the two
@@ -836,10 +856,23 @@ make a new session over the pairwise identities, which a restore keeps.
 > `NET-327` refuses a bundle of each party that does not hold the pairwise
 > identity. A device that left the device set of the user holds that identity.
 > The renewal guard below is the check against such a device.
+>
+> *Cause of `NET-384`.* A peer whose offer ended makes a new bundle, and a relay
+> took that bundle, thus the peer sends it no more. A client that drops it
+> leaves the two parties with no channel until the next offer. Each answer makes
+> a queue and owes its `DEL`, thus a peer that sends many bundles gets a bound.
+>
+> *Residual of `NET-384`.* A bundle can name a queue that takes flight 1 and that
+> no party reads. The handshake then runs until `INVITE_TTL`, and a newer bundle
+> waits for that time. A party that holds the secret of the guard can cause this
+> wait. An earlier end would let a second bundle of that party end an honest
+> handshake that runs.
 
 - **[NET-330]** A client with a stale channel that holds a candidate
   address of the peer under rule 9 MUST send its bundle again to that
-  address, until a relay answers it there and not again in a later run.
+  address, until a relay answers it there and not again in a later run. The
+  record to a candidate address MUST take the form with no proof, because a
+  device that left the set of the peer can write such an address.
 
 > *Residual.* A stale party whose peer lost its queue sends its bundle into a
 > queue that no relay holds. The two meet again when the peer takes a new queue
@@ -890,9 +923,11 @@ commitment    = SHA3-256( "umbra/v1/renewal-guard" || R )
   one question in the conversation of that contact. It MUST run the handshake
   of that bundle only after the user accepts. A later bundle of that kind MUST
   take the place of the kept one, and the client MUST NOT show a second
-  question for it. The kept bundle ends `INVITE_TTL` after its arrival, as the
-  offer of `NET-326` does, and the question ends with it. A refusal of the
-  user erases the kept bundle.
+  question for it. It MUST NOT take the place of a bundle that the user
+  accepted, or of one that `NET-384` keeps, and the client drops it while a
+  handshake of `NET-327` runs for that contact. The kept bundle ends
+  `INVITE_TTL` after its arrival, as the offer of `NET-326` does, and the
+  question ends with it. A refusal of the user erases the kept bundle.
 
   A bundle whose record carries the correct `R` runs its handshake with no
   question, also while another bundle waits. The client keeps the bundle and
@@ -937,9 +972,13 @@ commitment    = SHA3-256( "umbra/v1/renewal-guard" || R )
 > value at once. `R` leaves the device in the record of a bundle alone. That
 > record travels under the queue end-to-end layer of the queue of the peer,
 > which no relay opens. Under `NET-330` the record can reach a party that
-> wrote a dead-channel blob. That party then holds `R`, and it holds no
-> pairwise identity of the sender. Thus it makes no bundle that passes
-> `NET-327`. The counter gives two guard records of one ratchet an order
+> wrote a dead-channel blob. The key of that blob comes from the static
+> pairwise secret, which each of the two parties can calculate. Thus a device
+> that left the set of the user can write a blob in the name of the contact.
+> That device also holds the pairwise identity of the user. With `R` it would
+> make a bundle that the contact answers with no question. Therefore the record
+> to a candidate address carries no `R`, and the contact asks its user. The
+> counter gives two guard records of one ratchet an order
 > that does not depend on the order of their arrival.
 >
 > *Cause of the question.* A proof that fails is not always an attack. A
@@ -1064,6 +1103,7 @@ relay MUST NOT retain an identifier of a deleted group queue.
 | --- | --- | --- |
 | `GROUP_RETENTION` | 30 days from acceptance | **[NET-246]** A relay MUST erase a record `GROUP_RETENTION` after its acceptance. The value equals `GROUP_SILENT_EVICT` of Part 11 §11.10: a member silent for 30 days is evicted, thus no member needs a record older than the retention |
 | `GROUP_QUEUE_QUOTA` | 32 MiB of records for each group queue | **[NET-247]** If the records of a group queue exceed this quota, the relay MUST erase the oldest record first. **[NET-248]** A relay MUST NOT erase a record below `GROUP_RETENTION` for a cause other than this quota or a `GDEL` |
+| `GROUP_RECORDS_MAX` | 256 MiB of records in the group queues of one relay together | **[NET-383]** A relay MUST reject a `GPOST` above this bound with `BUSY`, and it MUST NOT erase a record of another group queue for it. A record that expired can count until the next sweep of the relay. The bound holds no share for one group queue, and Part 15 §15.3 states the residual |
 | `GROUP_POST_RATE` | 60 records in each 60 s for each group queue, relay-local | `NET-240` and `NET-241` apply it |
 | `GROUP_READ_GRACE` | 30 days | `NET-242` keeps the previous `read_pk` for this period |
 | `GROUP_WRITE_GRACE` | 24 h | `NET-242` keeps the previous `write_pk` for this period |
@@ -2216,12 +2256,12 @@ emits a `B0` cover cell. This cover cell is bit-indistinguishable from a real
 
 **[NET-291]** A relay MUST send each cell that it starts on a circuit that ends
 at it on a tick of that clock. An answer, a `MSG`, a `NACK`, and a reflected
-loop cell each take one tick. The three exceptions are the `EXTENDED` cell of a
-build, the drain of `NET-037`, and the answers of an attachment circuit under
-`NET-360`. The first tick of a clock that starts, at a new circuit or at a
-circuit whose client woke it, MUST come after a wait from the same
-exponential distribution. A first tick at once would follow the cell that
-started the clock.
+loop cell each take one tick. The four exceptions are the `EXTENDED` cell of a
+build, the drain of `NET-037`, the answers of an attachment circuit under
+`NET-360`, and the `MEAS_ECHO` cell of Part 10 `REL-204`. The first tick of a
+clock that starts, at a new circuit or at a circuit whose client woke it, MUST
+come after a wait from the same exponential distribution. A first tick at once
+would follow the cell that started the clock.
 
 **[NET-360]** On a circuit that carries the attachment commands of Part 12, a
 relay MUST send the answers to the commands of one cell when it serves that
@@ -2399,7 +2439,8 @@ MUST NOT hold more than `RELAY_ANSWER_BYTES_MAX` together.
 an answer above that bound, a relay MUST drop the newest answer of the circuit
 that holds the most answer bytes, until the answer fits. When no other circuit
 holds more than the circuit of the answer would hold with it, the relay MUST
-drop that answer. The command of each dropped answer goes again.
+drop that answer. The command of each dropped answer goes again, except an
+`IGET` (Part 6 rule `WIR-546`).
 
 > *Cause of `NET-375`.* The bound of `NET-365` holds for one circuit.
 > `RELAY_CIRCUITS_MAX` circuits of 8 MiB each hold 4 TiB, and the
@@ -2488,9 +2529,10 @@ a link for these bounds.
 > | `RELAY_BACKLOG_MAX`, `NET-377` | 384 MiB |
 > | All three | 768 MiB, which leaves 632 MiB of the kit of 1 400 MiB |
 >
-> An exit relay holds its chunk store of 1 GiB beside them, inside its kit of
-> 2 500 MiB. The circuits, their keys, the sessions, and the links of relays
-> take the rest. The sum of a relay that shares the bound with other clients
+> An exit relay holds its chunk store of 1 GiB beside them, and the records of
+> `QUEUE_RECORDS_MAX` and `GROUP_RECORDS_MAX`, which are 512 MiB together. With
+> each bound full, 196 MiB of its kit of 2 500 MiB stay. The circuits, their
+> keys, the sessions, and the links of relays take that rest. The sum of a relay that shares the bound with other clients
 > rises with their backlogs, thus a party near the bound sees when the other
 > clients of that relay hold more in all. Each shared bound of this section
 > and the memory of the relay itself give that same sum.
@@ -2861,7 +2903,9 @@ record that no relay accepts needs a user and not a timer.
   the ARQ after a `LIMIT`, a `BUSY`, or an `ADMISSION`, under the rules of that
   section. The rule covers each record that the client makes for itself as well.
   Those records are a flight of §3.2.6, the bundle of a renewal, the first
-  record of `NET-292`, and the address of a rotation.
+  record of `NET-292`, the address of a rotation, the record of a renewal
+  guard, and the hello of Part 9 §9.6. A client keeps a hello for one run. It
+  MUST tell the user of a hello whose ARQ stopped.
 - **[NET-219]** A client MUST NOT send one record more than
   `SEND_MAX_ATTEMPTS` times. **[NET-220]** If a record holds no relay
   acknowledgment `SEND_GIVE_UP` after its first send, the client MUST stop the
@@ -3320,7 +3364,7 @@ network answers the path itself.
 
 UMBRA has one relay population. The directory lists each relay, measures each
 relay, and ranks each relay by reputation (Part 10). The listing, the operator
-dossier (Part 10 §10.5.1), and the measurements are a public record. Legal
+dossier (Part 10 §10.6), and the measurements are a public record. Legal
 process can name each relay, and an adversary can select each relay for an
 attack (A2, A5). Part 15 §15.1 and §15.3 record that exposure.
 
@@ -4080,9 +4124,11 @@ spare circuit buys a wake nothing.
 
 **[NET-100]** **A client MUST NOT hold a push-wake session longer than 6 s,
 because U4 then fails.** The watch of a locked client at a tick of Periodic
-mode is no push-wake session: it carries no cover cell, it runs at most once in
-each `PERIODIC_INTERVAL`, and Part 8 `PERIODIC_WATCH_MAX` bounds it
-(`NTF-153`). U4 permits 100 000 000 bytes each month, which is about
+mode is no push-wake session: it runs at most once in each
+`PERIODIC_INTERVAL`, and Part 8 `PERIODIC_WATCH_MAX` bounds it (`NTF-153`). The
+queue relay sends cover on its circuits under `NET-035`, and Part 8 §8.4.3
+gives the cost. U4 binds Instant mode, thus the arithmetic below does not count
+that cost. U4 permits 100 000 000 bytes each month, which is about
 3 333 333 bytes each day. At a session length *W* the 289 session opens of the
 184 wakes give 289 × *W* pacing ticks. Of those ticks 289 carry a real
 delivery, and each other tick carries a `B0` cover cell.

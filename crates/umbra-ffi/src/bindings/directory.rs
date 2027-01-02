@@ -75,7 +75,18 @@ pub struct DirectoryLink {
     /// The search key of each label of this device and of each issuer
     /// label that a call evaluated under the pinned VOPRF key (`DIS-204`).
     /// Each link of one route shares it.
-    search_keys: Arc<std::sync::Mutex<BTreeMap<Vec<u8>, [u8; 64]>>>,
+    search_keys: Arc<std::sync::Mutex<SearchKeys>>,
+    /// The count of [`SearchKeys::locks`] at the start of the call of this
+    /// link.
+    locks_seen: u64,
+}
+
+/// The held search keys, and the count of the locks that dropped them. A
+/// call that runs across a lock holds no key here after it.
+#[derive(Default)]
+struct SearchKeys {
+    keys: BTreeMap<Vec<u8>, [u8; 64]>,
+    locks: u64,
 }
 
 impl From<DirError> for FfiError {
@@ -186,15 +197,19 @@ impl DirectoryLink {
             held: Arc::default(),
             keyset: Arc::default(),
             search_keys: Arc::default(),
+            locks_seen: 0,
         })
     }
 
     /// The link for one call, from the head and the key set that the store
     /// holds.
     fn with_held(&self, held: Option<HeldHead>, keyset: Vec<u8>) -> Self {
+        let locks_seen = locked(&self.search_keys).locks;
+
         DirectoryLink {
             held: Arc::new(std::sync::Mutex::new(held)),
             keyset: Arc::new(std::sync::Mutex::new(Some(keyset))),
+            locks_seen,
             ..self.clone()
         }
     }
@@ -221,39 +236,39 @@ impl DirectoryLink {
     /// work. The output of the VOPRF for one input under the pinned key does
     /// not change.
     fn held_search_key(&self, input: &[u8]) -> Result<[u8; 64], FfiError> {
-        let held = self
-            .search_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(input)
-            .copied();
+        let held = locked(&self.search_keys).keys.get(input).copied();
         if let Some(key) = held {
             return Ok(key);
         }
 
         let key = self.search_key(input)?;
-        let mut keys = self
-            .search_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if keys.len() >= SEARCH_KEYS_HELD {
-            keys.clear();
-        }
-        keys.insert(input.to_vec(), key);
+        self.hold_search_key(input, key);
         Ok(key)
+    }
+
+    /// Holds a search key for the next call, unless the client locked since
+    /// the start of this call.
+    fn hold_search_key(&self, input: &[u8], key: [u8; 64]) {
+        let mut held = locked(&self.search_keys);
+        if held.locks != self.locks_seen {
+            return;
+        }
+
+        if held.keys.len() >= SEARCH_KEYS_HELD {
+            held.keys.clear();
+        }
+        held.keys.insert(input.to_vec(), key);
     }
 
     /// Drops each held search key, at a lock. The inputs name the labels of
     /// this device.
     pub(super) fn forget_search_keys(&self) {
-        let mut keys = self
-            .search_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for key in keys.values_mut() {
+        let mut held = locked(&self.search_keys);
+        for key in held.keys.values_mut() {
             key.zeroize();
         }
-        keys.clear();
+        held.keys.clear();
+        held.locks = held.locks.wrapping_add(1);
     }
 
     /// The newest entry of a label of this device under a fresh head, read
@@ -849,16 +864,22 @@ impl Drop for HeldLink<'_> {
 impl Handle {
     /// The route to the directory, for a device that owns its channels.
     fn directory_link(&self) -> Result<HeldLink<'_>, FfiError> {
-        let inner = locked(&self.inner);
+        let mut guard = locked(&self.inner);
+        let inner = &mut *guard;
 
         // DEV-287: a linked device makes no contact of its own.
         if !inner.owns_channels {
             return Err(FfiError::NotFound);
         }
 
-        let before = inner.client.newest_head()?;
         let directory = inner.directory.as_ref().ok_or(FfiError::Offline)?;
-        let keyset = inner.client.log_keyset(&directory.pins.keyset)?;
+
+        // DIS-207: another key set of the build drops the heads too, thus
+        // the read of the newest head comes after it.
+        let keyset = inner
+            .client
+            .log_keyset(&directory.pins.keyset, &mut OsRng)?;
+        let before = inner.client.newest_head()?;
         let link = directory.with_held(before, keyset.clone());
 
         Ok(HeldLink {
@@ -1254,10 +1275,30 @@ impl Handle {
                 .put_published(&marked, &mut OsRng)?;
         }
 
-        match link.write_staged(&entry.label, &entry.name, key_of, entry.version, &tombstone) {
-            // A label that the directory tombstoned already, or holds no
-            // more, is retired.
-            Ok(()) | Err((_, FfiError::NotFound | FfiError::Stale)) => self.retired(entry),
+        let write = || {
+            link.write_staged(
+                &entry.label,
+                &entry.name,
+                &key_of,
+                entry.version,
+                &tombstone,
+            )
+        };
+        let mut written = write();
+
+        // `Stale` also names a challenge that the directory lost at a new
+        // start, or whose time ended. The next challenge is a new one.
+        if matches!(written, Err((_, FfiError::Stale))) {
+            written = write();
+        }
+
+        match written {
+            // A label that the directory holds no more is retired.
+            Ok(()) | Err((_, FfiError::NotFound)) => self.retired(entry),
+            Err((_, FfiError::Stale)) => {
+                let read = self.entry_standing(link, &marked);
+                self.settle_stale_retire(&marked, read)
+            }
             // The log holds the version before for certain, thus the store
             // goes back to the entry as it stood.
             Err((WriteFault::Refused, error)) => {
@@ -1267,6 +1308,22 @@ impl Handle {
             // The directory may hold the tombstone: the mark stays, and the
             // upkeep reads the log.
             Err((WriteFault::Unknown, error)) => Err(error),
+        }
+    }
+
+    /// Settles a tombstone that the directory refused as stale against the
+    /// `read` of the log (`DIS-205`). Only a tombstone in the log shows that
+    /// the label is retired. In each other case the mark stays for the
+    /// upkeep, since the queue must live as long as the log names it.
+    fn settle_stale_retire(
+        &self,
+        entry: &Published,
+        read: Result<(Standing, Option<Shown>), FfiError>,
+    ) -> Result<(), FfiError> {
+        let (standing, shown) = read?;
+        match self.settle_pending(entry, standing, shown.as_ref(), unix_now()) {
+            Settled::Done => Ok(()),
+            Settled::Retire | Settled::Upkeep => Err(FfiError::Stale),
         }
     }
 
@@ -1938,19 +1995,7 @@ impl Handle {
             .find(|entry| via_text(entry) == label)
             .ok_or(FfiError::NotFound)?;
 
-        // A write that waits, and a version of another writer, take no
-        // rotation over them: the rotation would drop the mark of the
-        // write, or the queue that the log names (`DIS-139`, `DIS-205`).
-        if entry.pending.is_some() || entry.foreign {
-            return Err(FfiError::Busy);
-        }
-        if matches!(
-            self.entry_standing(&link, &entry),
-            Ok((Standing::Staged | Standing::Foreign, _))
-        ) {
-            return Err(FfiError::Busy);
-        }
-
+        self.check_rotation(&link, &entry)?;
         if let Some((previous, _)) = entry.previous.take() {
             self.end_rendezvous(previous);
             let _ = locked(&self.inner)
@@ -2104,6 +2149,24 @@ impl Handle {
 }
 
 impl Handle {
+    /// Whether a rotation can go over `entry`. A write that waits, and a
+    /// version of another writer, take no rotation over them: the rotation
+    /// would drop the mark of the write, or the queue that the log names
+    /// (`DIS-139`, `DIS-205`).
+    fn check_rotation(&self, link: &DirectoryLink, entry: &Published) -> Result<(), FfiError> {
+        if entry.pending.is_some() || entry.foreign {
+            return Err(FfiError::Busy);
+        }
+        if matches!(
+            self.entry_standing(link, entry),
+            Ok((Standing::Staged | Standing::Foreign, _))
+        ) {
+            return Err(FfiError::Busy);
+        }
+
+        Ok(())
+    }
+
     /// Publishes a handle of `name` under a discriminator that no party
     /// holds. The caller holds the claim mark.
     fn claim_free_handle(&self, link: &DirectoryLink, name: &str) -> Result<String, FfiError> {
@@ -2171,6 +2234,7 @@ impl Handle {
             .into_iter()
             .find(|entry| entry.kind == EntryKind::Handle)
             .ok_or(FfiError::NotFound)?;
+        self.check_rotation(&link, &entry)?;
 
         let rotation = entry.rotation.checked_add(1).ok_or(FfiError::TooLong)?;
         let old_of = self.entry_key_of(EntryKind::Handle, entry.index, entry.rotation);
@@ -2575,6 +2639,67 @@ mod tests {
         assert!(signer_of(&shown, &held, Some(&before)).is_none());
     }
 
+    /// A link whose route answers no call.
+    #[allow(clippy::unwrap_used)]
+    fn unreachable_link() -> DirectoryLink {
+        DirectoryLink {
+            route: DirectoryRoute {
+                relay: Url::parse("https://127.0.0.1:1/").unwrap(),
+                key_id: 1,
+                gateway: KeyPair::generate(&mut OsRng).public().clone(),
+            },
+            pins: Arc::new(DirectoryPins {
+                key_config: Vec::new(),
+                keyset: Vec::new(),
+                vrf_public: [0; 32],
+                voprf_public: [0; 32],
+            }),
+            tls: native::tls_config().unwrap(),
+            held: Arc::default(),
+            keyset: Arc::default(),
+            search_keys: Arc::default(),
+            locks_seen: 0,
+        }
+    }
+
+    #[test]
+    fn a_call_that_runs_across_a_lock_holds_no_search_key_after_it() {
+        let link = unreachable_link();
+        let call = link.with_held(None, Vec::new());
+        call.hold_search_key(b"before", [1; 64]);
+        assert_eq!(locked(&link.search_keys).keys.len(), 1);
+
+        // The lock drops each key, and the call that started before it puts
+        // none back. A call after the unlock holds one again.
+        link.forget_search_keys();
+        call.hold_search_key(b"across", [2; 64]);
+        assert!(locked(&link.search_keys).keys.is_empty());
+        let next = link.with_held(None, Vec::new());
+        next.hold_search_key(b"after", [3; 64]);
+        assert_eq!(locked(&link.search_keys).keys.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_new_handle_key_goes_over_no_write_that_waits() {
+        let (handle, directory) = super::super::tests::open("handle-key-waits");
+        let entry = waiting(1, EntryKind::Handle, PendingWrite::Retire, 1_800_000_000);
+        {
+            let mut inner = locked(&handle.inner);
+            inner.directory = Some(unreachable_link());
+            inner.client.put_published(&entry, &mut OsRng).unwrap();
+        }
+
+        // DIS-205: the rotation would drop the mark of the tombstone, and
+        // the log would then show that tombstone as a takeover.
+        assert_eq!(handle.rotate_handle_key(), Err(FfiError::Busy));
+        let held = locked(&handle.inner).client.published().unwrap();
+        assert_eq!(held.first().unwrap().pending, Some(PendingWrite::Retire));
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     /// An entry at version 2 whose write `pending` waits for its answer.
     fn waiting(id: u8, kind: EntryKind, pending: PendingWrite, at: u64) -> Published {
         Published {
@@ -2669,6 +2794,20 @@ mod tests {
         let settled = handle.settle_pending(&link, Standing::Foreign, Some(&other), now);
         assert_eq!(settled, Settled::Upkeep);
         assert!(held(4).is_some());
+
+        // A directory that lost its challenge refuses the tombstone as
+        // stale. The log still names the queue, thus the entry and its mark
+        // stay, also when the log does not answer.
+        let refused = handle.settle_stale_retire(&link, Ok((Standing::Own, None)));
+        assert!(matches!(refused, Err(FfiError::Stale)));
+        let silent = handle.settle_stale_retire(&link, Err(FfiError::Offline));
+        assert!(matches!(silent, Err(FfiError::Offline)));
+        assert_eq!(held(4).unwrap().pending, Some(PendingWrite::Retire));
+
+        // A tombstone in the log ends the entry.
+        let read = Ok((Standing::Foreign, Some(tombstone)));
+        handle.settle_stale_retire(&link, read).unwrap();
+        assert!(held(4).is_none());
 
         drop(handle);
         let _ = std::fs::remove_dir_all(&directory);

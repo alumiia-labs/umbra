@@ -83,6 +83,11 @@ const _: () = assert!(
 pub const MANIFEST_REFS_PER_CHUNK: usize = 271;
 /// `MAX_DATA_CHUNKS`.
 pub const MAX_DATA_CHUNKS: usize = MAX_DESCRIPTOR_REFS * MANIFEST_REFS_PER_CHUNK;
+/// `BACKUP_OBJECT_MAX` of Part 4 §4.7.2, in bytes: the plaintext that the
+/// data chunks of `BACKUP_DESC_REFS` manifest chunks hold. The padding needs
+/// one byte for its marker.
+pub const BACKUP_OBJECT_MAX: usize =
+    crate::identity::BACKUP_DESC_REFS * MANIFEST_REFS_PER_CHUNK * SEGMENT_SIZE - 1;
 /// `VOICE_MAX_SECONDS`.
 pub const VOICE_MAX_SECONDS: u16 = 900;
 /// `UPLOAD_QUOTA_DAY`, in bytes, before the replicas.
@@ -129,5 +134,20 @@ mod tests {
         assert_eq!(SEGMENT_SIZE, 32_634);
         assert_eq!(MAX_DATA_CHUNKS, 72_899);
         assert_eq!(MANIFEST_REFS_PER_CHUNK, SEGMENT_SIZE / 120);
+    }
+
+    #[test]
+    fn the_largest_backup_object_fits_one_root_entry() {
+        use crate::identity::BACKUP_DESC_REFS;
+        assert_eq!(BACKUP_OBJECT_MAX, 61_906_697);
+
+        let data_chunks = segment::segment_count(BACKUP_OBJECT_MAX);
+        assert_eq!(data_chunks, 1_897);
+        assert_eq!(manifest::manifest_chunks(data_chunks), BACKUP_DESC_REFS);
+
+        // BackupEntry of Part 4 §4.7.2: 980 bytes with its head of 3.
+        let descriptor = umbra_wire::descriptor::FIXED
+            + BACKUP_DESC_REFS * umbra_wire::descriptor::CHUNK_REF_LEN;
+        assert_eq!(descriptor, 977);
     }
 }

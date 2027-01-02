@@ -1,14 +1,22 @@
 # A relay that phase 2 did not start yet has nothing to restart. The relays
-# of this server restart one at a time. The run stops at a relay that
-# does not stay up (umbra-restart), before it reaches the next server.
+# of this server restart one at a time. Each one restarts, also after a
+# fault of another one, because the next run notifies no restart again. A
+# relay that does not stay up (umbra-restart) then stops the run, before it
+# reaches the next server.
 - name: Restart umbra-relay
   ansible.builtin.shell:
     cmd: |
       set -eu
       systemctl daemon-reload
+      failed=""
       {% for relay in relays %}
       if systemctl is-active --quiet umbra-relay@{{ relay.name }}.service; then
-          /usr/local/sbin/umbra-restart umbra-relay@{{ relay.name }}.service {{ relay.port }}
+          /usr/local/sbin/umbra-restart umbra-relay@{{ relay.name }}.service {{ relay.port }} ||
+              failed="$failed {{ relay.name }}"
       fi
       {% endfor %}
+      if [ -n "$failed" ]; then
+          echo "these relays did not stay up:$failed" >&2
+          exit 1
+      fi
   changed_when: true
